@@ -1,4 +1,4 @@
--- Режимы 1 «большая скидка», 2 «торговцы» и 3 «сдать торговцу»: правила в docs/requirements.md.
+-- История цен и поиск предметов дешевле среднего: правила в docs/requirements.md.
 -- Чистая логика без API игры, проверяется в tests/goldalion_test.lua.
 
 local _, ns = ...
@@ -6,120 +6,104 @@ local _, ns = ...
 -- Значения по умолчанию, цены в меди. После загрузки ns.opts — сохранённые настройки
 -- игрока, а эта таблица остаётся в ns.defaults.
 ns.opts = {
-  minDiscount = 0.5,     -- лот должен стоить не больше 50% опорной цены
-  minProfit = 50 * 100,  -- 50 с
-  maxCost = 2 * 10000,   -- 2 з за выкуп всей дешёвой группы
-  maxLots = 10,          -- не больше стольких лотов в дешёвой группе
-  minQuality = 2,        -- необычное
-  outlierFactor = 5,     -- лоты дороже 5 медиан не считаются конкурентами
-  confirmSpread = 1.2,   -- второй конкурент должен стоить не дороже 120% первого
-  minHistoryDays = 3,
-  historyDays = 14,
+  minDiscount = 0.2,        -- лот дешевле среднего минимум на 20%
+  windowDays = 14,          -- за сколько прошлых дней считается среднее
+  minDays = 5,              -- столько дней окна у предмета должна быть цена
+  maxCost = 5 * 10000,      -- бюджет на выкуп одного предмета: 5 з
+  minStackValue = 50 * 100, -- полный стак по средней цене стоит не меньше 50 с
+  suffixMinLevel = 30,      -- вещи со случайным суффиксом сохраняются от этого требуемого уровня
+  remindHours = 8,          -- напомнить о скане, если прошло больше
   -- ponytail: комиссия 5% взята из Classic и в Forever не проверена; сверить по первому письму о продаже
   cut = 0.05,
-  openWithAuction = true, -- показывать окно при открытии аукциона
-  minLevel = 0,          -- требуемый уровень предмета не ниже; 0 — любой
-  vendorMinProfit = 10 * 100, -- режим «торговцы»: 10 с с одной закупки (стака)
-  vendorMinLevel = 0,
-  vendorOnlyZone = false, -- только торговцы в текущей зоне
-  sellMinProfit = 10 * 100, -- режим «сдать торговцу»: 10 с со всех выкупленных лотов предмета
+  openWithAuction = true,   -- показывать окно при открытии аукциона
 }
 
-function ns.median(sorted)
-  local n = #sorted
-  if n % 2 == 1 then return sorted[(n + 1) / 2] end
-  return (sorted[n / 2] + sorted[n / 2 + 1]) / 2
+ns.KEEP_DAYS = 30     -- столько дней истории хранится и рисуется на графике
+local MARKET_SHARE = 0.2 -- рыночная цена — средняя по самым дешёвым 20% штук
+
+function ns.today()
+  return math.floor(time() / 86400)
 end
 
--- days: { [день] = минимальная цена }. День skipDay (сегодняшний) не учитывается.
--- nil, если дней меньше minDays.
-function ns.historyMedian(days, minDays, skipDay)
-  local prices = {}
-  for day, price in pairs(days or {}) do
-    if day ~= skipDay then prices[#prices + 1] = price end
-  end
-  if #prices < minDays then return nil end
-  table.sort(prices)
-  return ns.median(prices)
+-- «5 мин», «9 ч 5 мин», «2 дн 3 ч».
+function ns.ago(seconds)
+  local minutes = math.floor(seconds / 60)
+  if minutes < 60 then return ("%d мин"):format(minutes) end
+  local hours = math.floor(minutes / 60)
+  if hours < 24 then return ("%d ч %d мин"):format(hours, minutes % 60) end
+  return ("%d дн %d ч"):format(math.floor(hours / 24), hours % 24)
 end
 
--- lots: массив { price = цена за штуку, count = количество } одного предмета; сортируется на месте.
--- hist: историческая медиана или nil.
--- Возвращает лучшую сделку { lots, units, cost, ref, reason, profit, discount } или nil.
-function ns.findDeal(lots, hist, opts)
-  if #lots == 0 then return nil end
-  table.sort(lots, function(a, b) return a.price < b.price end)
-
-  local prices = {}
-  for i, lot in ipairs(lots) do prices[i] = lot.price end
-  local cutoff = (hist or ns.median(prices)) * opts.outlierFactor
-  local n = #lots
-  while n > 0 and lots[n].price > cutoff do n = n - 1 end
-
-  local maxRatio = 1 - opts.minDiscount
-  local best
-
-  local function try(ref, reason)
-    local cost, units, count = 0, 0, 0
-    for i = 1, n do
-      local lot = lots[i]
-      if lot.price > maxRatio * ref then break end
-      cost, units, count = cost + lot.price * lot.count, units + lot.count, count + 1
-    end
-    if count == 0 or count > opts.maxLots or cost > opts.maxCost then return end
-    local profit = units * ref * (1 - opts.cut) - cost
-    if profit >= opts.minProfit and (not best or profit > best.profit) then
-      best = { lots = count, units = units, cost = cost, ref = ref, reason = reason, profit = profit,
-               discount = 1 - cost / units / ref }
-    end
-  end
-
-  for k = 1, n - 1 do
-    local nextPrice = lots[k + 1].price
-    local confirmed = hist or (k + 2 <= n and lots[k + 2].price <= nextPrice * opts.confirmSpread)
-    if lots[k].price <= maxRatio * nextPrice and confirmed then
-      if hist and hist < nextPrice then try(hist, "history") else try(nextPrice, "neighbors") end
-    end
-  end
-  if hist then try(hist, "history") end
-
-  return best
-end
-
--- Режим 2 «торговцы»: купить у NPC и выставить на аукцион.
--- lots: лоты предмета на аукционе (может быть пусто); hist: историческая медиана или nil.
--- vendor: { price = цена за штуку у торговца, stack = размер стака, limited = запас ограничен }.
--- Возвращает { lots = штук на аукционе, units, cost, ref, discount, profit, price, min, limited } или nil.
-function ns.findVendorDeal(lots, hist, vendor, opts)
-  -- ponytail: опорная цена — самый дешёвый лот, поэтому один демпингующий лот прячет сделку;
-  -- считать цену на глубине в стак, если начнёт мешать
-  local min, supply = nil, 0
+-- lots отсортированы по цене за штуку; total — штук во всех лотах.
+-- Один демпинговый лот рыночную цену почти не сдвигает, в отличие от минимума.
+function ns.marketPrice(lots, total)
+  local need = math.max(1, math.ceil(total * MARKET_SHARE))
+  local left, sum = need, 0
   for _, lot in ipairs(lots) do
-    supply = supply + lot.count
-    if not min or lot.price < min then min = lot.price end
+    local take = math.min(lot.count, left)
+    sum, left = sum + take * lot.price, left - take
+    if left == 0 then break end
   end
-  local ref = min and hist and math.min(min, hist) or min or hist
-  if not ref then return nil end -- на аукционе нет и раньше не было: цена неизвестна
-
-  local units = vendor.limited and 1 or vendor.stack
-  local cost = units * vendor.price
-  local profit = units * ref * (1 - opts.cut) - cost
-  if profit < opts.vendorMinProfit then return nil end
-  return { lots = supply, units = units, cost = cost, ref = ref, discount = 1 - vendor.price / ref,
-           profit = profit, price = vendor.price, min = min, limited = vendor.limited }
+  return sum / need
 end
 
--- Режим 3 «сдать торговцу»: выкупить лоты дешевле цены продажи торговцу и продать ему.
--- sell: цена продажи торговцу за штуку. Комиссии аукциона нет, цена гарантирована.
--- Возвращает { lots, units, cost, ref, discount, profit } или nil.
-function ns.findSellDeal(lots, sell, opts)
-  local cost, units, count = 0, 0, 0
-  for _, lot in ipairs(lots) do
-    if lot.price < sell then
-      cost, units, count = cost + lot.price * lot.count, units + lot.count, count + 1
+-- points — плоский массив { день, минимум, рыночная, штук, день, … }, дни по возрастанию.
+-- Повторный скан за тот же день: минимум — меньший из двух, остальное — из последнего скана.
+function ns.addPoint(points, day, min, market, qty)
+  local n = #points
+  if n > 0 and points[n - 3] == day then
+    points[n - 2], points[n - 1], points[n] = math.min(points[n - 2], min), market, qty
+  else
+    points[n + 1], points[n + 2], points[n + 3], points[n + 4] = day, min, market, qty
+  end
+end
+
+-- Точки старше firstDay отбрасываются; возвращает тот же или новый массив.
+function ns.prunePoints(points, firstDay)
+  local i = 1
+  while i <= #points and points[i] < firstDay do i = i + 4 end
+  if i == 1 then return points end
+  local kept = {}
+  for j = i, #points do kept[#kept + 1] = points[j] end
+  return kept
+end
+
+-- Рыночная цена за дни [today − window, today): сегодняшний день не считается, чтобы
+-- текущая цена сравнивалась с прошлыми. { days, mean, sd, min } или nil, если дней нет.
+function ns.stats(points, today, window)
+  local n, sum, squares, low = 0, 0, 0, nil
+  for i = 1, #(points or {}), 4 do
+    local day = points[i]
+    if day < today and day >= today - window then
+      local market = points[i + 2]
+      n, sum, squares = n + 1, sum + market, squares + market * market
+      if not low or points[i + 1] < low then low = points[i + 1] end
     end
   end
-  local profit = units * sell - cost
-  if count == 0 or profit < opts.sellMinProfit then return nil end
-  return { lots = count, units = units, cost = cost, ref = sell, discount = 1 - cost / units / sell, profit = profit }
+  if n == 0 then return nil end
+  local mean = sum / n
+  return { days = n, mean = mean, sd = math.sqrt(math.max(0, squares / n - mean * mean)), min = low }
+end
+
+-- lots отсортированы по цене за штуку; stats — из ns.stats; stack — размер полного стака.
+-- Выкупаются лоты не дороже среднего × (1 − скидка), пока хватает бюджета; стак можно
+-- купить частично (на аукционе Forever складываемое — товары, покупается любое количество).
+-- Возвращает { price, mean, sd, min, days, dev, units, cost, profit } или nil.
+function ns.findDeal(lots, stats, stack, opts)
+  if not stats or stats.days < opts.minDays then return nil end
+  -- дешёвое считается стаком: ткань по 50 м — это 10 с за стак
+  if stats.mean * stack < opts.minStackValue then return nil end
+  local limit = stats.mean * (1 - opts.minDiscount)
+  local cost, units = 0, 0
+  for _, lot in ipairs(lots) do
+    if lot.price > limit then break end
+    local take = math.min(lot.count, math.floor((opts.maxCost - cost) / lot.price))
+    if take <= 0 then break end
+    cost, units = cost + take * lot.price, units + take
+  end
+  if units == 0 then return nil end
+  local price = lots[1].price
+  return { price = price, mean = stats.mean, sd = stats.sd, min = stats.min, days = stats.days,
+           dev = price / stats.mean - 1, units = units, cost = cost,
+           profit = units * stats.mean * (1 - opts.cut) - cost }
 end

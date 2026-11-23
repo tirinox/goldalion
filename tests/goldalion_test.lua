@@ -1,109 +1,63 @@
 -- lua tests/goldalion_test.lua
--- 1) правила режимов на цифрах из docs/requirements.md; 2) сквозной прогон скана на заглушках API.
+-- 1) расчёты на цифрах из docs/requirements.md; 2) шесть дней сканов на заглушках API.
 
 local ns = {}
-assert(loadfile("Goldalion/VendorPrices.lua"))("Goldalion", ns)
+local now = 20000 * 86400 + 12 * 3600 -- полдень дня 20000
+time = function() return now end
 assert(loadfile("Goldalion/Deals.lua"))("Goldalion", ns)
 local opts = ns.opts
 
--- Сгенерированные цены: грубая нить 10 м, пустой флакон 20 м за пять штук, стак 20.
-assert(ns.vendorPrice[2320] == 10 and ns.vendorPrice[3371] == 4 and ns.vendorStack[3371] == 20)
-assert(ns.vendorStack[6217] == nil, "предметы со стаком 1 в таблицу стаков не попадают")
+---------------------------------------------------------------- расчёты
 
-local function lots(...)
-  local list = {}
-  for i, price in ipairs({ ... }) do list[i] = { price = price, count = 1 } end
-  return list
+-- Рыночная цена — средняя по самым дешёвым 20% штук: из 50 штук берутся 10.
+local lots = { { price = 100, count = 4 }, { price = 200, count = 6 }, { price = 900, count = 40 } }
+assert(ns.marketPrice(lots, 50) == (4 * 100 + 6 * 200) / 10)
+assert(ns.marketPrice({ { price = 700, count = 1 } }, 1) == 700, "один лот — его цена")
+
+-- Точки: повторный скан за день — меньший минимум и последние рыночная цена и количество.
+local points = {}
+ns.addPoint(points, 10, 500, 600, 30)
+ns.addPoint(points, 10, 550, 650, 25)
+assert(points[2] == 500 and points[3] == 650 and points[4] == 25 and #points == 4)
+ns.addPoint(points, 11, 400, 450, 10)
+assert(#points == 8)
+points = ns.prunePoints(points, 11)
+assert(#points == 4 and points[1] == 11)
+assert(#ns.prunePoints({}, 5) == 0)
+
+-- Статистика: сегодняшний день и дни раньше окна не считаются.
+points = {}
+for _, day in ipairs({ 1, 5, 6, 7, 8 }) do
+  local market = ({ [1] = 9999, [5] = 400, [6] = 600, [7] = 500, [8] = 1 })[day]
+  ns.addPoint(points, day, market - 50, market, 1)
 end
+local s = ns.stats(points, 8, 4) -- окно: дни 4–7
+assert(s.days == 3 and s.mean == 500 and s.min == 350)
+assert(math.abs(s.sd - math.sqrt(20000 / 3)) < 1e-9)
+assert(ns.stats(points, 2, 0) == nil and ns.stats(nil, 8, 14) == nil)
 
----------------------------------------------------------------- правила
+-- Сделка: среднее 5 с, порог 4 с; 10 штук по 3 с выкупаются, лоты по 5 с — нет.
+local stats = { days = 5, mean = 500, sd = 0, min = 500 }
+local d = ns.findDeal({ { price = 300, count = 10 }, { price = 500, count = 40 } }, stats, 20, opts)
+assert(d.units == 10 and d.cost == 3000 and d.price == 300 and d.mean == 500)
+assert(d.profit == 10 * 500 * 0.95 - 3000 and math.abs(d.dev + 0.4) < 1e-9)
+-- Ровно на пороге — выкупается; дороже порога — нет.
+assert(ns.findDeal({ { price = 400, count = 1 } }, stats, 20, opts).units == 1)
+assert(ns.findDeal({ { price = 401, count = 1 } }, stats, 20, opts) == nil)
+-- Мало дней истории.
+assert(ns.findDeal({ { price = 300, count = 1 } }, { days = 4, mean = 500, sd = 0, min = 500 }, 20, opts) == nil)
+-- Стак по средней дешевле 50 с: 20 × 2 с = 40 с — мимо; у несклада считается штука.
+assert(ns.findDeal({ { price = 100, count = 20 } }, { days = 5, mean = 200, sd = 0, min = 200 }, 20, opts) == nil)
+assert(ns.findDeal({ { price = 3000, count = 1 } }, { days = 5, mean = 4000, sd = 0, min = 4000 }, 1, opts) == nil)
+-- Бюджет: стак покупается частично, дорогой несклад не влезает целиком — сделки нет.
+local tight = setmetatable({ maxCost = 1000 }, { __index = opts })
+d = ns.findDeal({ { price = 300, count = 10 } }, stats, 20, tight)
+assert(d.units == 3 and d.cost == 900)
+assert(ns.findDeal({ { price = 3000, count = 1 } }, { days = 5, mean = 9000, sd = 0, min = 9000 }, 1, tight) == nil)
 
--- Пример из требований: 20 с и 25 с, дальше два лота по 1 з.
-local d = ns.findDeal(lots(2000, 2500, 10000, 10000), nil, opts)
-assert(d.lots == 2 and d.cost == 4500 and d.ref == 10000 and d.reason == "neighbors")
-assert(d.profit == 2 * 10000 * 0.95 - 4500)
-assert(math.abs(d.discount - 0.775) < 1e-9)
+assert(ns.ago(59) == "0 мин" and ns.ago(9 * 3600 + 300) == "9 ч 5 мин" and ns.ago(51 * 3600) == "2 дн 3 ч")
 
--- Пара «10 с и 1 з» без истории — не сделка; с историей — сделка по меньшей из цен.
-assert(ns.findDeal(lots(1000, 10000), nil, opts) == nil)
-d = ns.findDeal(lots(1000, 10000), 9000, opts)
-assert(d.ref == 9000 and d.reason == "history" and d.lots == 1)
-
--- Единственный лот оценивается по истории: ожерелье за 50 с при обычных 2 з.
-d = ns.findDeal(lots(5000), 20000, opts)
-assert(d.lots == 1 and d.profit == 20000 * 0.95 - 5000)
-assert(ns.findDeal(lots(5000), nil, opts) == nil)
-
--- Завышенный лот дороже 5 медиан не становится опорной ценой.
-assert(ns.findDeal(lots(2000, 2500, 3000, 50000), nil, opts) == nil)
-
--- Сумма выкупа всей группы больше лимита 2 з.
-assert(ns.findDeal(lots(15000, 15000, 100000, 100000), nil, opts) == nil)
-
--- Из нескольких разрывов берётся самый прибыльный: группа из трёх лотов против 1 з.
-d = ns.findDeal(lots(100, 2000, 2200, 10000, 10000), nil, opts)
-assert(d.lots == 3 and d.cost == 4300 and d.ref == 10000)
-
--- В дешёвой группе больше 10 лотов: 11 дешёвых против 12 дорогих — не сделка, 10 дешёвых — сделка.
-local function group(cheap)
-  local prices = {}
-  for i = 1, cheap do prices[i] = 100 end
-  for i = 1, 12 do prices[cheap + i] = 10000 end
-  return lots(table.unpack(prices))
-end
-assert(ns.findDeal(group(11), nil, opts) == nil)
-assert(ns.findDeal(group(10), nil, opts).lots == 10)
-
--- Прибыль меньше 50 с.
-assert(ns.findDeal(lots(100, 300, 300), nil, opts) == nil)
-
--- Стак: цена за штуку, а выкуп и прибыль считаются за весь стак.
-d = ns.findDeal({ { price = 1000, count = 20 }, { price = 5000, count = 1 }, { price = 5000, count = 1 } }, nil, opts)
-assert(d.units == 20 and d.cost == 20000 and d.profit == 20 * 5000 * 0.95 - 20000)
-
--- Историческая медиана требует минимум трёх дней.
-assert(ns.historyMedian({ [1] = 100, [2] = 300 }, 3) == nil)
-assert(ns.historyMedian({ [1] = 100, [2] = 300, [5] = 200 }, 3) == 200)
-assert(ns.historyMedian(nil, 3) == nil)
-
----------------------------------------------------------------- режим «торговцы»
-
--- Пример из требований: нить по 10 м у торговца, на аукционе от 1 с, стак 20.
-local thread = { price = 10, stack = 20 }
-d = ns.findVendorDeal({ { price = 100, count = 5 }, { price = 150, count = 1 } }, nil, thread, opts)
-assert(d.units == 20 and d.cost == 200 and d.ref == 100 and d.min == 100 and d.lots == 6)
-assert(d.profit == 20 * 100 * 0.95 - 200 and math.abs(d.discount - 0.9) < 1e-9)
-
--- Прибыль со стака меньше 10 с.
-assert(ns.findVendorDeal(lots(50), nil, thread, opts) == nil)
-
--- На аукционе нет: без истории цена неизвестна, с историей берётся она.
-assert(ns.findVendorDeal({}, nil, thread, opts) == nil)
-d = ns.findVendorDeal({}, 200, thread, opts)
-assert(d.ref == 200 and d.min == nil and d.lots == 0)
-
--- Единственный завышенный лот: история ниже, берётся она.
-d = ns.findVendorDeal(lots(1000), 100, thread, opts)
-assert(d.ref == 100 and d.min == 1000)
-
--- Ограниченный запас: считается одна штука, даже если предмет складывается.
-d = ns.findVendorDeal(lots(50000), nil, { price = 2000, stack = 20, limited = true }, opts)
-assert(d.units == 1 and d.limited and d.profit == 50000 * 0.95 - 2000)
-
----------------------------------------------------------------- режим «сдать торговцу»
-
--- Пример из требований: торговец берёт по 15 с; лот за 1 м и стак 5 × 10 с выкупаются, лот за 20 с — нет.
-d = ns.findSellDeal({ { price = 1, count = 1 }, { price = 1000, count = 5 }, { price = 2000, count = 1 } }, 1500, opts)
-assert(d.lots == 2 and d.units == 6 and d.cost == 5001 and d.ref == 1500 and d.profit == 6 * 1500 - 5001)
--- Прибыль меньше 10 с; лот ровно по цене торговца; торговец предмет не берёт (цена 0).
-assert(ns.findSellDeal(lots(1400), 1500, opts) == nil)
-assert(ns.findSellDeal(lots(1500), 1500, opts) == nil)
-assert(ns.findSellDeal(lots(1), 0, opts) == nil)
-
----------------------------------------------------------------- сквозной скан и окно
-
--- День skipDay в исторической медиане не учитывается.
-assert(ns.historyMedian({ [1] = 100, [2] = 300, [5] = 200 }, 3, 5) == nil)
+---------------------------------------------------------------- сквозной сценарий
 
 -- Заглушка виджета: любое поле — такая же заглушка, любой вызов возвращает заглушку.
 local dummyMeta = {}
@@ -117,68 +71,41 @@ end
 dummyMeta.__call = function() return dummy() end
 
 local handler, timers, loaded = nil, {}, false
-local rowInit, shown, provider = nil, false, nil
-local MONKEY, WHALE = "Перчатки обезьяны", "Перчатки кита"
--- { название, количество, качество, выкуп, itemID, данные загружены сразу }
-local AUCTIONS = {
-  { MONKEY, 1, 2, 2000, 100, true },
-  { MONKEY, 1, 2, 2500, 100, true },
-  { MONKEY, 1, 2, 10000, 100, true },
-  { MONKEY, 1, 2, 10000, 100, false }, -- второй конкурент появится только после догрузки
-  { WHALE, 1, 2, 9000, 100, true },    -- тот же itemID, другой суффикс: отдельный предмет
-  { WHALE, 1, 2, 9500, 100, true },
-  { "Ткань", 1, 1, 200, 500, true },   -- белое: хранится, но скрыто настройкой качества
-  { "Ткань", 1, 1, 9000, 500, true },
-  { "Ткань", 1, 1, 9000, 500, true },
-  { "Хлам", 1, 0, 1, 300, true },      -- серое: торговец берёт по 15 с, в «Скидках» не показывается
-  { "Хлам", 5, 0, 5000, 300, true },
-  { "Хлам", 1, 0, 2000, 300, true },
-  { "Без выкупа", 1, 2, 0, 400, true },
-  { "Нить", 5, 1, 500, 600, true },    -- товар торговца: 1 с за штуку
-  { "Нить", 1, 1, 120, 600, true },
-  { "Мука", 2, 1, 400, 700, true },    -- у торговца игрок её не видел: цена и продавец из баз
-  { "Мука", 1, 1, 200, 700, true },
-}
-ns.vendorPrice[700], ns.vendorStack[700] = 25, 20
-ns.vendorPrice[500] = 1 -- у ткани есть цена покупки, но Questie не знает её торговцев
--- Заглушка Questie: муку продают три NPC, первый — только Альянсу.
-LibQuestieDB = {
-  RequireContract = function(version) return version == 4 end,
-  Item = { vendors = function(id) return id == 700 and { 11, 12, 13 } or nil end },
-  Npc = {
-    friendlyToFaction = function(id) return ({ [11] = "A", [12] = "AH", [13] = "H" })[id] end,
-    name = function(id) return "Пекарь " .. id end,
-    zoneID = function() return 1637 end,
-  },
-}
-C_Map = { GetAreaInfo = function(area) return "Зона " .. area end }
--- { название, itemID, цена за пачку, штук в пачке, запас (−1 — без ограничения), стак, цена не только в деньгах }
-local MERCHANT = {
-  { "Нить", 600, 50, 5, -1, 20 },
-  { "Рецепт", 601, 2000, 1, 1, 1 },    -- на аукционе его нет и не было: цена неизвестна
-  { "За жетоны", 602, 100, 1, -1, 1, true },
-}
-local npcName = "Лавочник"
-function UnitName() return npcName end
-local zoneName = "Оргриммар"
-function GetRealZoneText() return zoneName end
-function GetMerchantNumItems() return #MERCHANT end
-function GetMerchantItemID(i) return MERCHANT[i][2] end
-function GetMerchantItemLink(i) return "|cnIQ1:|Hitem:1|h[" .. MERCHANT[i][1] .. "]|h|r" end
-function GetMerchantItemMaxStack(i) return MERCHANT[i][6] end
-C_MerchantFrame = {
-  GetItemInfo = function(i)
-    local m = MERCHANT[i]
-    return { name = m[1], price = m[3], stackCount = m[4], numAvailable = m[5], hasExtendedCost = m[7] or false }
-  end,
-}
-function PanelTemplates_SetNumTabs() end
-function PanelTemplates_SetTab() end
+local rowInit, shown, provider, tooltipHook = nil, false, nil, nil
+local said = {}
 
-print = function() end
+-- itemID → { базовое название, требуемый уровень, стак }
+local ITEMS = {
+  [100] = { "Перчатки", 20, 1 },  -- с суффиксом и 20-го уровня: не храним
+  [101] = { "Пояс", 35, 1 },      -- с суффиксом и 35-го: храним
+  [102] = { "Кольцо", 10, 1 },    -- без суффикса: уровень не важен
+  [300] = { "Хлам", 0, 20 },      -- серое: не храним
+  [501] = { "Шёлк", 0, 20 },
+  [502] = { "Магическая ткань", 0, 20 },
+}
+-- Лоты дня: { название, количество, качество, выкуп, itemID, данные загружены сразу }
+local AUCTIONS
+local function normalDay()
+  AUCTIONS = {
+    { "Перчатки обезьяны", 1, 2, 9000, 100, true },
+    { "Пояс медведя", 1, 2, 20000, 101, true },
+    { "Кольцо", 1, 2, 10000, 102, true },
+    { "Хлам", 1, 0, 50, 300, true },
+    { "Шёлк", 10, 1, 2000, 501, true },
+    { "Шёлк", 10, 1, 2000, 501, true },
+    { "Без выкупа", 1, 2, 0, 102, true },
+  }
+  for _ = 1, 4 do AUCTIONS[#AUCTIONS + 1] = { "Магическая ткань", 10, 1, 5000, 502, true } end
+end
+
+print = function(...) said[#said + 1] = table.concat({ ... }, " ") end
 SlashCmdList, UISpecialFrames, UIParent = {}, {}, dummy()
-tinsert, time, GetTime = table.insert, os.time, os.clock
+tinsert, GetTime, date = table.insert, os.clock, os.date
 GameTooltip = dummy()
+Enum = dummy()
+TooltipDataProcessor = { AddTooltipPostCall = function(_, fn) tooltipHook = fn end }
+local tooltipLink
+TooltipUtil = { GetDisplayedItem = function() return "", tooltipLink end }
 function HandleModifiedItemClick() return false end
 function ButtonFrameTemplate_HidePortrait() end
 function ButtonFrameTemplate_HideButtonBar() end
@@ -206,9 +133,12 @@ C_Timer = { After = function(_, fn) timers[#timers + 1] = fn end }
 C_Item = {
   RequestLoadItemDataByID = function() end,
   GetItemInfoInstant = function() return 1, "", "", "", 134400, 4, 0 end,
-  -- требуемый уровень: перчатки 20-го, остальное без ограничения; торговцу сдаётся только хлам
-  GetItemInfo = function(id) return "", "", 1, 1, id == 100 and 20 or 0, "", "", 1, "", 1, id == 300 and 1500 or 0 end,
+  GetItemInfo = function(id)
+    local item = ITEMS[id]
+    return item[1], "", 1, 1, item[2], "", "", item[3]
+  end,
 }
+local function link(id, name) return "|cnIQ2:|Hitem:" .. id .. "::::::::30:1489|h[" .. name .. "]|h|r" end
 C_AuctionHouse = {
   ReplicateItems = function() end,
   GetNumReplicateItems = function() return #AUCTIONS end,
@@ -216,9 +146,11 @@ C_AuctionHouse = {
     local a = AUCTIONS[i + 1]
     return a[1], 1, a[2], a[3], true, 1, "", 0, 0, a[4], 0, nil, nil, nil, nil, 0, a[5], a[6] or loaded
   end,
-  GetReplicateItemLink = function(i) return "|cnIQ2:|Hitem:1|h[" .. AUCTIONS[i + 1][1] .. "]|h|r" end,
+  GetReplicateItemLink = function(i) return link(AUCTIONS[i + 1][5], AUCTIONS[i + 1][1]) end,
 }
 
+-- База старой версии сбрасывается целиком: старые настройки значили другое.
+GoldalionDB = { history = { Horde = { ["1:Старое"] = { [19990] = 5 } } }, opts = { minDiscount = 0.5 } }
 assert(loadfile("Goldalion/Scan.lua"))("Goldalion", ns)
 assert(loadfile("Goldalion/UI.lua"))("Goldalion", ns)
 local function fire(event, ...) handler(nil, event, ...) end
@@ -228,180 +160,113 @@ end
 
 fire("ADDON_LOADED", "Goldalion")
 local db = GoldalionDB
+assert(db.version == 2 and next(db.history) == nil and ns.opts.minDiscount == 0.2)
 local controls = ns.settingControls
-assert(ns.opts == db.opts and ns.opts.minDiscount == 0.5, "настройки по умолчанию видны через сохранённые")
-assert(controls.minDiscount.get() == 50)
-assert(controls.minProfit.get() == 50 and controls.maxLots.get() == 10)
--- Сумма выкупа: 13 ступеней от 10 с до 1000 з, 2 з — пятая.
-assert(controls.maxCost.get() == 5)
-controls.maxCost.set(1)
-assert(ns.opts.maxCost == 1000)
-controls.maxCost.set(13)
-assert(ns.opts.maxCost == 10000000 and controls.maxCost.get() == 13)
-controls.maxCost.set(5)
-assert(ns.opts.maxCost == 20000)
-
--- Окно торговца: товары за деньги запоминаются с ценой за штуку, товар за жетоны — нет.
-fire("MERCHANT_SHOW")
-local known = db.vendor[600]
-assert(known.price == 10 and known.stack == 20 and known.limited == nil and known.npc == "Лавочник")
-assert(db.vendor[601].limited == true and db.vendor[602] == nil)
--- Другой торговец продаёт дороже: остаётся дешёвый. Тот же торговец поднял цену: запись обновляется.
-npcName, MERCHANT[1][3] = "Барыга", 100
-fire("MERCHANT_UPDATE")
-assert(db.vendor[600].price == 10 and db.vendor[600].npc == "Лавочник")
-npcName = "Лавочник"
-fire("MERCHANT_SHOW")
-assert(db.vendor[600].price == 20)
-MERCHANT[1][3] = 50
-fire("MERCHANT_SHOW")
-assert(db.vendor[600].price == 10)
-runTimers()
+assert(controls.minDiscount.get() == 20 and controls.maxCost.get() == 6 and controls.minStackValue.get() == 3)
 
 ns.startScan()
 assert(ns.scanning == nil, "без открытого аукциона скан не стартует")
 
+-- Первое открытие аукциона: сканов ещё не было.
 fire("AUCTION_HOUSE_SHOW")
 assert(shown == true, "окно открывается вместе с аукционом")
-ns.startScan()
-assert(ns.scanning == "wait" and ns.status)
-fire("REPLICATE_ITEM_LIST_UPDATE")
-fire("REPLICATE_ITEM_LIST_UPDATE") -- повторное событие не должно начать чтение заново
-loaded = true                      -- данные предмета догрузились перед повторным проходом
-runTimers()
+assert(said[#said]:find("сканов ещё не было", 1, true))
 
-assert(ns.scanning == nil and ns.status == nil)
-assert(#db.lastDeals == 1, "ожидалась одна сделка, получено " .. #db.lastDeals)
-local deal = db.lastDeals[1]
-assert(deal.link:find(MONKEY, 1, true) and deal.lots == 2 and deal.cost == 4500 and deal.ref == 10000)
-assert(db.lastScan.lots == #AUCTIONS and db.lastScan.items == 6 and db.lastScan.withoutItemData == 0)
-assert(provider == db.lastDeals, "список в окне обновлён после скана")
+local function scanDay()
+  ns.startScan()
+  assert(ns.scanning == "wait")
+  fire("REPLICATE_ITEM_LIST_UPDATE")
+  fire("REPLICATE_ITEM_LIST_UPDATE") -- повторное событие не должно начать чтение заново
+  loaded = true
+  runTimers()
+  loaded = false
+  assert(ns.scanning == nil and ns.status == nil)
+end
 
--- Вкладка «Торговцы»: нить по 10 м у торговца против 1 с на аукционе; рецепт без цены не показан.
--- Мука по 25 м из таблицы цен против 2 с на аукционе; продавец из Questie, подходящий Орде.
-assert(#db.vendorDeals == 2, "ожидались две сделки торговцев, получено " .. #db.vendorDeals)
-local seedDeal, vendorDeal = db.vendorDeals[1], db.vendorDeals[2]
-assert(seedDeal.link:find("Мука", 1, true) and seedDeal.seed == true and seedDeal.price == 25)
-assert(seedDeal.reason == "Пекарь 12" and seedDeal.zone == "Зона 1637" and seedDeal.others == 1)
-assert(seedDeal.units == 20 and seedDeal.cost == 500 and seedDeal.ref == 200 and seedDeal.lots == 3)
-assert(vendorDeal.link:find("Нить", 1, true) and vendorDeal.reason == "Лавочник" and vendorDeal.zone == "Оргриммар")
-assert(vendorDeal.units == 20 and vendorDeal.cost == 200 and vendorDeal.ref == 100 and vendorDeal.lots == 6)
-assert(vendorDeal.seed == nil, "увиденный у торговца товар не помечается как непроверенный")
-ns.selectTab(2)
-assert(provider == db.vendorDeals and db.tab == 2, "вкладка показывает свой список")
-local vendorRow = dummy()
-rowInit(vendorRow, vendorDeal)
-assert(vendorRow.deal == vendorDeal)
-controls.vendorMinProfit.set(50)
-runTimers()
-assert(ns.opts.vendorMinProfit == 5000 and #db.vendorDeals == 0 and provider == db.vendorDeals)
-controls.vendorMinProfit.set(10)
-runTimers()
-assert(#db.vendorDeals == 2)
--- Требуемый уровень: у нити и муки его нет, фильтр уровня их прячет.
-controls.vendorMinLevel.set(1)
-runTimers()
-assert(#provider == 0 and #db.vendorDeals == 2, "фильтр уровня прячет строки, список не пересчитывается")
-controls.vendorMinLevel.set(0)
--- Только текущая зона: в Оргриммаре — нить, в зоне пекарей — мука, оба пекаря-продавца Орды.
-controls.vendorOnlyZone.set(true)
-runTimers()
-assert(#db.vendorDeals == 1 and db.vendorDeals[1].reason == "Лавочник")
-zoneName = "Зона 1637"
-fire("ZONE_CHANGED_NEW_AREA")
-runTimers()
-assert(#db.vendorDeals == 1 and db.vendorDeals[1].reason == "Пекарь 12" and db.vendorDeals[1].others == 1)
-zoneName = "Оргриммар"
-controls.vendorOnlyZone.set(false)
-runTimers()
-assert(#db.vendorDeals == 2)
-fire("ZONE_CHANGED_NEW_AREA") -- фильтр выключен: пересчёта нет
-assert(#timers == 0)
--- Игрок дошёл до торговца мукой: его цена заменяет стартовую.
-MERCHANT[#MERCHANT + 1] = { "Мука", 700, 30, 1, -1, 20 }
-fire("MERCHANT_SHOW")
-runTimers()
-seedDeal = db.vendorDeals[1]
-assert(seedDeal.link:find("Мука", 1, true) and seedDeal.seed == nil and seedDeal.price == 30 and seedDeal.reason == "Лавочник")
--- Без Questie или при его ошибке стартовых данных нет, пересчёт не падает.
-LibQuestieDB.Item.vendors = function() error("сломано") end
-assert(ns.seedVendor(701) == false and ns.seedVendor(700).sellers[1].npc == "Пекарь 12", "ответ по предмету кешируется")
+-- Пять обычных дней. Одна пачка ткани догружается со второго прохода.
+local day0 = ns.today()
+for i = 0, 4 do
+  now = (day0 + i) * 86400 + 12 * 3600
+  normalDay()
+  AUCTIONS[#AUCTIONS][6] = false
+  scanDay()
+  assert(#db.deals == 0, "без пяти прошлых дней сделок нет")
+end
+local history = db.history.Horde
+local cloth = history["502:Магическая ткань"]
+assert(#cloth == 20 and cloth[2] == 500 and cloth[3] == 500 and cloth[4] == 40, "пачка ткани догружена")
+assert(history["101:Пояс медведя"] and history["102:Кольцо"] and history["501:Шёлк"])
+assert(history["100:Перчатки обезьяны"] == nil, "суффикс ниже 30-го уровня не хранится")
+assert(history["300:Хлам"] == nil, "серое не хранится")
+assert(db.lastScan.items == 4 and db.lastScan.withoutItemData == 0)
 
--- Вкладка «Сдать торговцу»: два лота хлама из трёх дешевле 15 с за штуку. Фильтр уровня «Скидок» её не трогает.
-assert(#db.sellDeals == 1, "ожидалась одна сделка продажи торговцу, получено " .. #db.sellDeals)
-local sellDeal = db.sellDeals[1]
-assert(sellDeal.link:find("Хлам", 1, true) and sellDeal.lots == 2 and sellDeal.reason == 6)
-assert(sellDeal.cost == 5001 and sellDeal.ref == 1500 and sellDeal.profit == 3999)
-ns.selectTab(3)
-assert(provider == db.sellDeals and db.tab == 3)
-rowInit(dummy(), sellDeal)
-controls.minLevel.set(60)
-controls.sellMinProfit.set(50)
-runTimers()
-assert(#db.sellDeals == 0 and provider == db.sellDeals)
-controls.sellMinProfit.set(10)
-runTimers()
-assert(#provider == 1)
-controls.minLevel.set(0)
-runTimers()
-ns.selectTab(1)
-assert(provider == db.lastDeals)
+-- Напоминание: через час — просто время, через 9 часов — пора сканировать.
+now = now + 3600
+fire("AUCTION_HOUSE_SHOW")
+assert(said[#said]:find("1 ч 0 мин назад", 1, true) and not said[#said]:find("пора", 1, true))
+now = now + 8 * 3600
+fire("AUCTION_HOUSE_SHOW")
+assert(said[#said]:find("9 ч 0 мин назад — пора сканировать", 1, true))
+assert(ns.scanStale())
 
-local day = math.floor(os.time() / 86400)
-assert(db.history.Horde["100:" .. MONKEY][day] == 2000 and db.history.Horde["100:" .. WHALE][day] == 9000)
-assert(db.history.Horde["500:Ткань"][day] == 200, "история пишется и для белых предметов")
+-- Шестой день: ткань и пояс подешевели на 40%, кольцо на 10%, шёлк на 50%.
+now = (day0 + 5) * 86400 + 12 * 3600
+normalDay()
+AUCTIONS[#AUCTIONS + 1] = { "Магическая ткань", 10, 1, 3000, 502, true }
+AUCTIONS[2][4], AUCTIONS[3][4] = 12000, 9000
+AUCTIONS[5][4], AUCTIONS[6][4] = 1000, 1000
+scanDay()
+assert(#db.deals == 2, "ожидались ткань и пояс, получено " .. #db.deals)
+local belt, mage = db.deals[1], db.deals[2]
+assert(belt.link:find("Пояс медведя", 1, true) and belt.cost == 12000 and belt.profit == 19000 - 12000)
+assert(mage.link:find("Магическая ткань", 1, true) and mage.units == 10 and mage.cost == 3000 and mage.days == 5)
+assert(math.abs(mage.dev + 0.4) < 1e-9 and provider == db.deals)
 
--- Цены того же предмета с другими суффиксами: у «обезьяны» это два лота «кита».
-local min, median, lotCount, variants = ns.variantStats(deal.key)
-assert(min == 9000 and median == 9250 and lotCount == 2 and variants == 1)
-assert(ns.variantStats("500:Ткань") == nil and ns.variantStats(nil) == nil, "вариант один — статистики нет")
+-- Шёлк: стак 20 × 2 с = 40 с — ниже порога 50 с. Порог 20 с его показывает.
+controls.minStackValue.set(2)
+runTimers()
+assert(ns.opts.minStackValue == 2000 and #db.deals == 3)
+-- Бюджет 10 с: ткани 3 штуки, шёлка 10 штук по 1 с, пояс за 1 з 20 с не влезает.
+controls.maxCost.set(1)
+runTimers()
+for _, deal in ipairs(db.deals) do
+  assert(deal.cost <= 1000)
+  if deal.key == "502:Магическая ткань" then assert(deal.units == 3) end
+  assert(deal.key ~= "101:Пояс медведя")
+end
+controls.maxCost.set(6)
+controls.minStackValue.set(3)
+runTimers()
+assert(#db.deals == 2)
 
--- Строка списка заполняется без ошибок.
+-- Строка списка, график и подсказка работают без ошибок.
 local row = dummy()
-rowInit(row, deal)
-assert(row.deal == deal and row.created == true)
+rowInit(row, mage)
+assert(row.deal == mage and row.created == true)
+ns.showChart(mage.key, mage.link)
+ns.showChart("999:Нет истории", link(999, "Нет истории"))
+local added
+local tooltip = { AddDoubleLine = function(_, left, right) added = right end }
+tooltipLink = link(502, "Магическая ткань")
+tooltipHook(tooltip)
+assert(added == "среднее 5с 0м, мин 5с 0м")
+added, tooltipLink = nil, link(999, "Нет истории")
+tooltipHook(tooltip)
+assert(added == nil)
 assert(ns.money(4500) == "45с 0м" and ns.money(14500) == "1з 45с" and ns.money(7) == "7м")
 
--- Смена настроек пересчитывает сделки без нового скана.
-controls.minQuality.set(1)
-runTimers()
-assert(#db.lastDeals == 2 and rawget(db.opts, "minQuality") == 1, "белая ткань появилась в списке")
-controls.minDiscount.set(99)
-runTimers()
-assert(ns.opts.minDiscount == 0.99 and #db.lastDeals == 0 and provider == db.lastDeals)
-controls.minDiscount.set(50)
-controls.openWithAuction.set(false)
-runTimers()
-assert(#db.lastDeals == 2 and ns.opts.openWithAuction == false)
--- Требуемый уровень: перчатки 20-го проходят фильтр 20 и отсекаются фильтром 21, ткань без уровня — нет.
--- Лотов в памяти нет, как после /reload: фильтр работает по сохранённому списку.
-local scan = ns.scan
-ns.scan = nil
-controls.minLevel.set(20)
-runTimers()
-assert(#provider == 1 and provider[1].link:find(MONKEY, 1, true) and #db.lastDeals == 2)
-controls.minLevel.set(21)
-runTimers()
-assert(#provider == 0)
-controls.minLevel.set(0)
-runTimers()
-assert(provider == db.lastDeals and #provider == 2)
-ns.scan = scan
-
--- Клик по заголовку сортирует список: новая колонка по убыванию, повторный клик — по возрастанию,
--- текстовая колонка сразу по возрастанию.
+-- Сортировка: отклонение по первому клику по возрастанию, прибыль — по убыванию.
+ns.sortBy("dev")
+assert(db.deals[1].dev <= db.deals[2].dev)
 ns.sortBy("cost")
-assert(db.lastDeals[1].cost == 4500 and db.lastDeals[2].cost == 200 and provider == db.lastDeals)
+assert(db.deals[1].cost == 12000)
 ns.sortBy("cost")
-assert(db.lastDeals[1].cost == 200 and db.lastDeals[2].cost == 4500)
-ns.sortBy("name")
-assert(db.lastDeals[1].link:find(MONKEY, 1, true) and db.lastDeals[2].link:find("Ткань", 1, true))
-ns.sortBy("name")
-assert(db.lastDeals[1].link:find("Ткань", 1, true))
+assert(db.deals[1].cost == 3000)
 ns.sortBy("profit")
-assert(db.lastDeals[1].profit >= db.lastDeals[2].profit)
 
 -- Выключенная настройка не открывает окно; /gold переключает его.
+controls.openWithAuction.set(false)
+runTimers()
 shown = false
 fire("AUCTION_HOUSE_CLOSED")
 fire("AUCTION_HOUSE_SHOW")
@@ -409,12 +274,12 @@ assert(shown == false)
 SlashCmdList.GOLDALION("")
 assert(shown == true)
 
--- Устаревшие дни истории вычищаются при следующем скане, предметы без дней удаляются.
-db.history.Horde["999:Старый"] = { [day - 30] = 5 }
-ns.startScan()
-fire("REPLICATE_ITEM_LIST_UPDATE")
-runTimers()
-assert(db.history.Horde["999:Старый"] == nil)
+-- Через 30 дней старые точки вычищаются, предметы без точек удаляются.
+history["1:Давнее"] = { day0 - 40, 1, 1, 1 }
+now = (day0 + 30) * 86400 + 12 * 3600
+normalDay()
+scanDay()
+assert(history["1:Давнее"] == nil and #history["502:Магическая ткань"] == 4 * 6, "остались дни 1–5 и 30")
 
 -- Закрытие аукциона посреди скана прерывает его.
 ns.startScan()

@@ -1,4 +1,4 @@
--- Полный скан аукциона, история цен, товары торговцев и пересчёт сделок всех режимов.
+-- Полный скан аукциона, дневная история цен и список предметов дешевле среднего.
 --   /gold        показать или скрыть окно
 --   /gold scan   полный скан (аукцион должен быть открыт)
 
@@ -6,13 +6,14 @@ local ADDON, ns = ...
 local AH = C_AuctionHouse
 local frame = CreateFrame("Frame")
 
+local DB_VERSION = 2        -- 1 — старые режимы сделок; при смене база начинается заново
 local BATCH = 500           -- лотов за кадр
 local RETRY_PASSES = 5      -- повторных проходов по лотам без данных предмета
 
 local db
 local t0, total, lotsByKey, infoByKey, deferred, requested
 
--- UI.lua подменяет: refresh(true) — изменился список сделок, refresh() — только статус.
+-- UI.lua подменяет: refresh(true) — изменился список, refresh() — только статус.
 ns.refresh = function() end
 ns.toggleUI = function() end
 
@@ -33,145 +34,40 @@ function ns.money(copper)
   return ("%dм"):format(copper)
 end
 
--- Стартовые данные о товаре торговца, пока игрок сам к нему не зашёл: цена из VendorPrices.lua,
--- а кто продаёт — из базы Questie, если она установлена. Запас и скидка за репутацию неизвестны.
-local QUESTIE_CONTRACT = 4
-local seeds = {} -- itemID → запись или false
-
-local function lookupSeed(itemID)
-  local price, questie = ns.vendorPrice[itemID], LibQuestieDB
-  if not (price and questie and questie.RequireContract(QUESTIE_CONTRACT)) then return false end
-  local faction = UnitFactionGroup("player") == "Horde" and "H" or "A"
-  local sellers = {}
-  for _, npcID in ipairs(questie.Item.vendors(itemID) or {}) do
-    local friendly = questie.Npc.friendlyToFaction(npcID)
-    if not friendly or friendly:find(faction, 1, true) then
-      local area = questie.Npc.zoneID(npcID)
-      sellers[#sellers + 1] = { npc = questie.Npc.name(npcID) or "?", zone = area and C_Map.GetAreaInfo(area) or "" }
-    end
-  end
-  return #sellers > 0 and { price = price, stack = ns.vendorStack[itemID] or 1, seed = true, sellers = sellers }
+-- История своей фракции: аукционы фракций раздельные.
+-- ponytail: набор правил в ключ не входит; добавить, если играешь на нескольких
+function ns.history()
+  local faction = UnitFactionGroup("player") or "?"
+  db.history[faction] = db.history[faction] or {}
+  return db.history[faction]
 end
 
-function ns.seedVendor(itemID)
-  if seeds[itemID] == nil then
-    -- чужой аддон: его ошибка не должна ронять пересчёт
-    local ok, seed = pcall(lookupSeed, itemID)
-    seeds[itemID] = ok and seed or false
-  end
-  return seeds[itemID]
+-- Ключ предмета: itemID и название из ссылки, так варианты с разными суффиксами не смешиваются.
+function ns.keyOf(link)
+  local id, name = link:match("item:(%d+)"), link:match("%[(.-)%]")
+  return id and name and id .. ":" .. name
 end
 
--- Требуемый уровень запоминается в сделке: фильтр по нему применяет окно, без пересчёта.
--- nil, если данных предмета нет в кеше.
-local function requiredLevel(itemID)
-  return (select(5, C_Item.GetItemInfo(itemID)))
+function ns.scanStale()
+  local last = db.lastScan
+  return not last or time() - last.time >= ns.opts.remindHours * 3600
 end
 
--- Пересчитывает сделки по лотам последнего скана с текущими настройками.
+-- Пересчитывает список по лотам последнего скана с текущими настройками.
 function ns.evaluate()
   local scan = ns.scan
   if not scan then return end -- после /reload лотов в памяти нет: остаётся сохранённый список
-  local opts, deals, sellDeals = ns.opts, {}, {}
+  local history, opts, deals = ns.history(), ns.opts, {}
   for key, lots in pairs(scan.lots) do
     local info = scan.info[key]
-    -- Режим «сдать торговцу»: качество не фильтруется. Цена продажи торговцу у всех суффиксов
-    -- одна; запоминается, когда данные предмета появились в кеше. 0 — торговец не берёт.
-    info.sell = info.sell or select(11, C_Item.GetItemInfo(info.itemID))
-    local sellDeal = info.sell and ns.findSellDeal(lots, info.sell, opts)
-    if sellDeal then
-      sellDeal.key, sellDeal.link, sellDeal.reason = key, info.link, sellDeal.units -- в последней колонке — штук
-      sellDeals[#sellDeals + 1] = sellDeal
-    end
-    if info.quality >= opts.minQuality then
-      local hist = ns.historyMedian(scan.history[key], opts.minHistoryDays, scan.day)
-      local deal = ns.findDeal(lots, hist, opts)
-      if deal then
-        deal.key, deal.link, deal.level = key, info.link, requiredLevel(info.itemID)
-        deals[#deals + 1] = deal
-      end
+    local deal = ns.findDeal(lots, ns.stats(history[key], scan.day, opts.windowDays), info.stack, opts)
+    if deal then
+      deal.key, deal.link = key, info.link
+      deals[#deals + 1] = deal
     end
   end
   table.sort(deals, function(a, b) return a.profit > b.profit end)
-  db.lastDeals = deals
-  table.sort(sellDeals, function(a, b) return a.profit > b.profit end)
-  db.sellDeals = sellDeals
-
-  -- Режим «торговцы»: качество не фильтруется, предмет может отсутствовать на аукционе.
-  local vendorDeals, here = {}, opts.vendorOnlyZone and GetRealZoneText()
-  local function consider(key, itemID, vendor, link)
-    -- у запомненного товара торговец один, у стартовых данных — все из базы
-    local seller, count = nil, 0
-    for _, s in ipairs(vendor.sellers or { vendor }) do
-      if not here or s.zone == here then
-        seller, count = seller or s, count + 1
-      end
-    end
-    if not seller then return end
-    local hist = ns.historyMedian(scan.history[key], opts.minHistoryDays, scan.day)
-    local deal = ns.findVendorDeal(scan.lots[key] or {}, hist, vendor, opts)
-    if deal then
-      deal.key, deal.link, deal.reason, deal.zone = key, link, seller.npc, seller.zone
-      deal.seed, deal.others, deal.level = vendor.seed, count - 1, requiredLevel(itemID)
-      vendorDeals[#vendorDeals + 1] = deal
-    end
-  end
-  for itemID, vendor in pairs(db.vendor) do
-    consider(itemID .. ":" .. (vendor.link:match("%[(.-)%]") or ""), itemID, vendor, vendor.link)
-  end
-  -- Товары, которых игрок у торговцев ещё не видел. В истории есть и все предметы текущего скана.
-  for key in pairs(scan.history) do
-    local id, name = key:match("^(%d+):(.*)")
-    local itemID = tonumber(id)
-    local vendor = itemID and not db.vendor[itemID] and ns.seedVendor(itemID)
-    if vendor then
-      local info = scan.info[key]
-      consider(key, itemID, vendor, info and info.link or ("|Hitem:%d|h[%s]|h"):format(itemID, name))
-    end
-  end
-  table.sort(vendorDeals, function(a, b) return a.profit > b.profit end)
-  db.vendorDeals = vendorDeals
-end
-
--- Запоминает товары открытого торговца: только то, что продаётся за деньги.
--- Цена — та, что видит этот персонаж (со скидкой за репутацию).
-local function recordMerchant()
-  local npc, zone, added = UnitName("npc") or "?", GetRealZoneText() or "", 0
-  for i = 1, GetMerchantNumItems() do
-    local info, itemID, link = C_MerchantFrame.GetItemInfo(i), GetMerchantItemID(i), GetMerchantItemLink(i)
-    if info and itemID and link and info.price > 0 and info.stackCount > 0 and not info.hasExtendedCost then
-      local price, known = info.price / info.stackCount, db.vendor[itemID]
-      -- у разных торговцев цена может отличаться: держим самого дешёвого
-      if not known or price <= known.price or known.npc == npc then
-        if not known then added = added + 1 end
-        db.vendor[itemID] = { price = price, stack = GetMerchantItemMaxStack(i) or 1,
-                              limited = info.numAvailable >= 0 or nil, -- −1 значит «без ограничения»
-                              npc = npc, zone = zone, link = link }
-      end
-    end
-  end
-  if added > 0 then
-    say(("запомнил новых товаров торговца: %d (%s)"):format(added, npc))
-    ns.optionsChanged()
-  end
-end
-
--- Цены этого же предмета с другими суффиксами по последнему скану:
--- минимум, медиана, число лотов, число вариантов. nil, если других вариантов нет.
-function ns.variantStats(key)
-  local scan = ns.scan
-  local info = scan and scan.info[key]
-  if not info then return nil end
-  local prices, variants = {}, 0
-  for _, other in ipairs(scan.byItem[info.itemID]) do
-    if other ~= key then
-      variants = variants + 1
-      for _, lot in ipairs(scan.lots[other]) do prices[#prices + 1] = lot.price end
-    end
-  end
-  if variants == 0 then return nil end
-  table.sort(prices)
-  return prices[1], ns.median(prices), #prices, variants
+  db.deals = deals
 end
 
 -- Настройки меняются ползунком, поэтому пересчёт откладываем и склеиваем.
@@ -197,55 +93,56 @@ local function addLot(index)
     end
     return false
   end
-  if buyout == 0 or count == 0 then return true end
+  if quality == 0 or buyout == 0 or count == 0 then return true end -- серые не храним
 
-  -- Вариант предмета (суффикс) различаем по названию из ссылки.
   local link = AH.GetReplicateItemLink(index)
-  local name = link and link:match("%[(.-)%]")
-  if not name then return true end
-  local key = itemID .. ":" .. name
+  local key = link and ns.keyOf(link)
+  if not key then return true end
 
-  local lots = lotsByKey[key]
-  if not lots then
-    lots = {}
-    lotsByKey[key], infoByKey[key] = lots, { link = link, quality = quality, itemID = itemID }
+  local info = infoByKey[key]
+  if info == nil then
+    local baseName, _, _, _, level, _, _, stack = C_Item.GetItemInfo(itemID)
+    level = level or 0
+    -- случайный суффикс: в ссылке название длиннее базового. Таких вариантов тысячи,
+    -- поэтому низкоуровневые не храним.
+    if baseName and baseName ~= key:match(":(.*)") and level < ns.opts.suffixMinLevel then
+      info = false
+    else
+      info = { link = link, itemID = itemID, level = level, stack = stack or 1 }
+      lotsByKey[key] = {}
+    end
+    infoByKey[key] = info
   end
-  lots[#lots + 1] = { price = buyout / count, count = count }
+  if info then
+    local lots = lotsByKey[key]
+    lots[#lots + 1] = { price = buyout / count, count = count }
+  end
   return true
 end
 
-local function finishScan()
-  local day = math.floor(time() / 86400)
-  local faction = UnitFactionGroup("player")
-  -- ponytail: история делится только по фракции; добавить набор правил в ключ, если играешь на нескольких
-  db.history[faction] = db.history[faction] or {}
-  local history = db.history[faction]
+local function byPrice(a, b) return a.price < b.price end
 
-  local items, byItem = 0, {} -- byItem: itemID → ключи всех его вариантов (суффиксов)
+local function finishScan()
+  local day, history = ns.today(), ns.history()
+  local items, scanInfo = 0, {}
   for key, lots in pairs(lotsByKey) do
     items = items + 1
-    local itemID = infoByKey[key].itemID
-    byItem[itemID] = byItem[itemID] or {}
-    table.insert(byItem[itemID], key)
-    local min = lots[1].price
-    for i = 2, #lots do
-      if lots[i].price < min then min = lots[i].price end
-    end
-    local days = history[key] or {}
-    history[key] = days
-    if not days[day] or min < days[day] then days[day] = min end
+    scanInfo[key] = infoByKey[key]
+    table.sort(lots, byPrice)
+    local qty = 0
+    for _, lot in ipairs(lots) do qty = qty + lot.count end
+    history[key] = history[key] or {}
+    ns.addPoint(history[key], day, lots[1].price, ns.marketPrice(lots, qty), qty)
   end
 
-  for key, days in pairs(history) do
-    for d in pairs(days) do
-      if d <= day - ns.opts.historyDays then days[d] = nil end
-    end
-    if not next(days) then history[key] = nil end
+  for key, points in pairs(history) do
+    points = ns.prunePoints(points, day - ns.KEEP_DAYS + 1)
+    history[key] = #points > 0 and points or nil
   end
 
-  -- ponytail: лоты последнего скана остаются в памяти до следующего скана или /reload (десятки МБ
-  -- на 180 тыс. лотов), чтобы настройки применялись без рескана; перейти на плоские массивы, если мешает
-  ns.scan = { lots = lotsByKey, info = infoByKey, byItem = byItem, history = history, day = day }
+  -- ponytail: лоты последнего скана остаются в памяти до следующего скана или /reload,
+  -- чтобы настройки применялись без рескана; хранить только кандидатов, если память станет проблемой
+  ns.scan = { lots = lotsByKey, info = scanInfo, day = day }
   db.lastScan = { time = time(), lots = total, items = items, withoutItemData = #deferred, seconds = GetTime() - t0 }
   ns.scanning, ns.status = nil, nil
   lotsByKey, infoByKey, deferred, requested = nil, nil, nil, nil
@@ -290,23 +187,31 @@ function ns.startScan()
   end)
 end
 
+-- При открытии аукциона: сколько прошло с последнего скана, и напоминание, если давно.
+local function remindScan()
+  local last = db.lastScan
+  if not last then
+    say("сканов ещё не было — нажми «Сканировать»")
+  elseif ns.scanStale() then
+    say(("|cffff6060последний скан %s назад — пора сканировать|r"):format(ns.ago(time() - last.time)))
+  else
+    say(("последний скан %s назад"):format(ns.ago(time() - last.time)))
+  end
+end
+
 frame:RegisterEvent("ADDON_LOADED")
 frame:RegisterEvent("AUCTION_HOUSE_SHOW")
 frame:RegisterEvent("AUCTION_HOUSE_CLOSED")
 frame:RegisterEvent("REPLICATE_ITEM_LIST_UPDATE")
-frame:RegisterEvent("MERCHANT_SHOW")
-frame:RegisterEvent("MERCHANT_UPDATE") -- данные товаров догружаются уже после MERCHANT_SHOW
-frame:RegisterEvent("ZONE_CHANGED_NEW_AREA") -- для фильтра «только текущая зона»
 frame:SetScript("OnEvent", function(_, event, name)
   if event == "ADDON_LOADED" then
     if name == ADDON then
-      GoldalionDB = GoldalionDB or {}
+      if not GoldalionDB or GoldalionDB.version ~= DB_VERSION then
+        GoldalionDB = { version = DB_VERSION }
+      end
       db = GoldalionDB
-      db.history = db.history or {}
-      db.lastDeals = db.lastDeals or {}
-      db.vendor = db.vendor or {}           -- itemID → товар торговца
-      db.vendorDeals = db.vendorDeals or {}
-      db.sellDeals = db.sellDeals or {}
+      db.history = db.history or {} -- фракция → ключ → точки (см. ns.addPoint)
+      db.deals = db.deals or {}
       db.opts = db.opts or {}
       ns.db = db
       -- В db.opts лежит только то, что игрок поменял; остальное берётся из значений по умолчанию.
@@ -316,6 +221,7 @@ frame:SetScript("OnEvent", function(_, event, name)
     end
   elseif event == "AUCTION_HOUSE_SHOW" then
     ns.auctionOpen = true
+    remindScan()
     if ns.opts.openWithAuction then ns.toggleUI(true) end
     ns.refresh()
   elseif event == "AUCTION_HOUSE_CLOSED" then
@@ -325,10 +231,6 @@ frame:SetScript("OnEvent", function(_, event, name)
       say("аукцион закрыт, скан прерван")
     end
     setStatus(nil)
-  elseif event == "MERCHANT_SHOW" or event == "MERCHANT_UPDATE" then
-    recordMerchant()
-  elseif event == "ZONE_CHANGED_NEW_AREA" then
-    if ns.opts.vendorOnlyZone then ns.optionsChanged() end
   elseif ns.scanning == "wait" then -- первый REPLICATE_ITEM_LIST_UPDATE; дальше он сыплется на каждый догруженный предмет
     ns.scanning, total = "read", AH.GetNumReplicateItems()
     lotsByKey, infoByKey, deferred, requested = {}, {}, {}, {}

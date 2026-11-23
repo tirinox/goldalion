@@ -1,37 +1,26 @@
--- Главное окно со списком сделок и всплывающее окно настроек (кнопка «Настройки»).
+-- Главное окно со списком предметов дешевле среднего, окно графика цены (клик по строке),
+-- окно настроек и строка истории в подсказке любого предмета.
 
 local _, ns = ...
 
 local ROW_HEIGHT = 22
 local CELL_GAP = 8
 local FIRST_CELL_X = 28 -- место под иконку
-local COLUMNS = { -- ключ, ширина, выравнивание, заголовки по вкладкам
-  { "name", 240, "LEFT", "Предмет", "Предмет", "Предмет" },
-  { "lots", 50, "RIGHT", "Лотов", "На ауке", "Лотов" },
-  { "cost", 85, "RIGHT", "Выкуп", "Закупка", "Выкуп" },
-  { "ref", 85, "RIGHT", "Опорная", "Аукцион", "Торговцу" },
-  { "discount", 60, "RIGHT", "Скидка", "Скидка", "Скидка" },
-  { "profit", 85, "RIGHT", "Прибыль", "Прибыль", "Прибыль" },
-  { "reason", 110, "LEFT", "Причина", "Торговец", "Штук" },
+local COLUMNS = { -- ключ, ширина, выравнивание, заголовок
+  { "name", 220, "LEFT", "Предмет" },
+  { "price", 75, "RIGHT", "Цена" },
+  { "mean", 75, "RIGHT", "Среднее" },
+  { "dev", 50, "RIGHT", "Откл." },
+  { "units", 45, "RIGHT", "Штук" },
+  { "cost", 75, "RIGHT", "Выкуп" },
+  { "profit", 75, "RIGHT", "Прибыль" },
+  { "days", 40, "RIGHT", "Дней" },
 }
-local TABS = { "Скидки", "Торговцы", "Сдать торговцу" }
-local DEALS = { "lastDeals", "vendorDeals", "sellDeals" } -- списки сделок вкладок в ns.db
-local LEVEL_OPT = { "minLevel", "vendorMinLevel" }       -- у «Сдать торговцу» фильтра уровня нет
-local VENDOR_TAB = 2
-local REASON = { neighbors = "соседи", history = "история" }
-local tab = 1
+local ASCENDING = { name = true, dev = true } -- эти колонки по первому клику сортируются по возрастанию
+local POPUP_WIDTH, CHART_W, CHART_H = 320, 290, 150
 
--- Фильтр уровня применяется при показе, поэтому работает и на сохранённом после /reload списке.
--- Уровень неизвестен (сделка из старой версии или предмета не было в кеше) — считается нулевым.
-local function visibleDeals()
-  local deals, levelOpt = ns.db[DEALS[tab]], LEVEL_OPT[tab]
-  local min = levelOpt and ns.opts[levelOpt] or 0
-  if min <= 0 then return deals end
-  local shown = {}
-  for _, deal in ipairs(deals) do
-    if (deal.level or 0) >= min then shown[#shown + 1] = deal end
-  end
-  return shown
+local function percent(fraction)
+  return ("%+.0f%%"):format(fraction * 100)
 end
 
 local function createCells(parent, font)
@@ -67,37 +56,14 @@ local function initRow(row, deal)
     row:RegisterForClicks("LeftButtonUp")
     row:SetScript("OnEnter", function(self)
       GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-      local deal = self.deal
-      GameTooltip:SetHyperlink(deal.link)
-      local min, median, lots, variants = ns.variantStats(deal.key)
-      if deal.price then -- сделка режима «торговцы»
-        GameTooltip:AddLine(" ")
-        local seller = deal.reason .. (deal.zone ~= "" and ", " .. deal.zone or "")
-        if (deal.others or 0) > 0 then seller = seller .. (" и ещё %d"):format(deal.others) end
-        GameTooltip:AddDoubleLine("Продаёт", seller, 1, 1, 1, 1, 1, 1)
-        GameTooltip:AddDoubleLine("Цена за штуку", ns.money(deal.price), 1, 1, 1, 1, 1, 1)
-        GameTooltip:AddDoubleLine("Купить штук", deal.units .. (deal.limited and " (запас ограничен)" or ""), 1, 1, 1, 1, 1, 1)
-        if deal.seed then
-          GameTooltip:AddLine("Цена и торговец из базы, у торговца не проверены: запас может быть ограничен.", 1, 0.5, 0.25, true)
-        end
-        if not deal.min then
-          GameTooltip:AddLine("На аукционе сейчас нет, цена взята из истории.")
-        elseif deal.ref < deal.min then
-          GameTooltip:AddDoubleLine("Минимум на аукционе", ns.money(deal.min), 1, 1, 1, 1, 1, 1)
-          GameTooltip:AddLine("Обычно дешевле: цена взята из истории.")
-        end
-      elseif min then
-        GameTooltip:AddLine(" ")
-        GameTooltip:AddLine(("С другими суффиксами: лотов %d, вариантов %d"):format(lots, variants))
-        GameTooltip:AddDoubleLine("Минимум", ns.money(min), 1, 1, 1, 1, 1, 1)
-        GameTooltip:AddDoubleLine("Медиана", ns.money(median), 1, 1, 1, 1, 1, 1)
-      end
+      GameTooltip:SetHyperlink(self.deal.link) -- строку истории добавит хук подсказки
       GameTooltip:Show()
     end)
     row:SetScript("OnLeave", function() GameTooltip:Hide() end)
     row:SetScript("OnClick", function(self)
-      -- shift-клик вставляет ссылку в чат, обычный клик ищет предмет на аукционе
+      -- shift-клик вставляет ссылку в чат, обычный клик открывает график и ищет предмет на аукционе
       if not HandleModifiedItemClick(self.deal.link) then
+        ns.showChart(self.deal.key, self.deal.link)
         searchAuction(self.deal.link:match("%[(.-)%]"))
       end
     end)
@@ -106,12 +72,13 @@ local function initRow(row, deal)
   row.icon:SetTexture((select(5, C_Item.GetItemInfoInstant(deal.link))))
   local cells = row.cells
   cells.name:SetText(deal.link)
-  cells.lots:SetText(deal.lots)
+  cells.price:SetText(ns.money(deal.price))
+  cells.mean:SetText(ns.money(deal.mean))
+  cells.dev:SetText(percent(deal.dev))
+  cells.units:SetText(deal.units)
   cells.cost:SetText(ns.money(deal.cost))
-  cells.ref:SetText(ns.money(deal.ref))
-  cells.discount:SetText(("%.0f%%"):format(deal.discount * 100))
   cells.profit:SetText(ns.money(deal.profit))
-  cells.reason:SetText(REASON[deal.reason] or deal.reason) -- у торговцев здесь имя NPC, у «Сдать торговцу» — штук
+  cells.days:SetText(deal.days)
 end
 
 -- Сортировка списка: клик по заголовку колонки, повторный клик меняет направление.
@@ -135,15 +102,33 @@ end
 local function idleStatus()
   local last = ns.db.lastScan
   if not last then return "Открой аукцион и нажми «Сканировать»." end
-  local text = ("Скан %d мин назад: лотов %d, сделок %d."):format(
-    math.floor((time() - last.time) / 60), last.lots, #visibleDeals())
-  if not ns.scan then text = text .. " Список сохранён с прошлого сеанса." end
+  local text = ("Скан %s назад: лотов %d, предметов %d, дешевле среднего %d."):format(
+    ns.ago(time() - last.time), last.lots, last.items, #ns.db.deals)
+  if not ns.scan then text = text .. " Список с прошлого сеанса." end
+  if ns.scanStale() then text = "|cffff6060" .. text .. "|r" end
   return text
+end
+
+---------------------------------------------------------------- подсказка предмета
+
+-- Строка истории в подсказке любого предмета: в сумках, на аукционе, в чате.
+local function addHistoryLine(tooltip)
+  if not (ns.db and TooltipUtil) then return end
+  local _, link = TooltipUtil.GetDisplayedItem(tooltip)
+  local key = link and ns.keyOf(link)
+  local stats = key and ns.stats(ns.history()[key], ns.today(), ns.opts.windowDays)
+  if not stats then return end
+  tooltip:AddDoubleLine(("Goldalion, %d дн."):format(stats.days),
+    ("среднее %s, мин %s"):format(ns.money(stats.mean), ns.money(stats.min)), 1, 0.82, 0, 1, 1, 1)
+end
+
+if TooltipDataProcessor then
+  TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, addHistoryLine)
 end
 
 ---------------------------------------------------------------- настройки
 
--- Сумма выкупа выбирается по логарифмической шкале: 10с, 20с, 50с, 1з … 500з, 1000з.
+-- Суммы выбираются по логарифмической шкале: 10с, 20с, 50с, 1з … 500з, 1000з.
 local COST_STEPS = {}
 for _, unit in ipairs({ 1000, 10000, 100000, 1000000 }) do
   for _, factor in ipairs({ 1, 2, 5 }) do COST_STEPS[#COST_STEPS + 1] = unit * factor end
@@ -161,6 +146,12 @@ local function stepToCost(step)
   return COST_STEPS[math.floor(step + 0.5)]
 end
 
+local function costLabel(step)
+  local copper = stepToCost(step)
+  if copper >= 10000 then return ("%d з"):format(copper / 10000) end
+  return ("%d с"):format(copper / 100)
+end
+
 local function same(value) return value end
 
 local function text(format)
@@ -175,7 +166,7 @@ local function anyLevel(value)
   return value == 0 and "любой" or tostring(value)
 end
 
--- key → { get, set } в единицах элемента (проценты, серебро, ступени); через них же работают тесты.
+-- key → { get, set } в единицах элемента (проценты, ступени); через них же работают тесты.
 local controls = {}
 ns.settingControls = controls
 
@@ -231,95 +222,177 @@ local function checkbox(page, key, label, tooltip)
   page.y = page.y - 30
 end
 
--- values: { { значение, текст }, ... }
-local function dropdown(page, key, label, tooltip, values)
-  local d = CreateFrame("DropdownButton", nil, page, "WowStyle1DropdownTemplate")
-  d:SetPoint("TOPLEFT", title(page, label), "BOTTOMLEFT", 0, -4)
-  d:SetWidth(200)
-  controls[key] = { get = function() return ns.opts[key] end, set = function(value) setOption(key, value) end }
-  d:SetupMenu(function(_, root)
-    for _, item in ipairs(values) do
-      root:CreateRadio(item[2], function() return ns.opts[key] == item[1] end, function() controls[key].set(item[1]) end)
-    end
-  end)
-  tip(d, label, tooltip)
-  page.y = page.y - 50
-end
-
-local function levelSlider(page, key)
-  slider(page, key, "Минимальный требуемый уровень",
-    "Предметы, для которых нужен уровень ниже этого, не показываются. 0 — без ограничения.", 0, 60, 1, anyLevel)
-end
-
-local SETTINGS_PAGES = {
-  function(page) -- «Скидки»
-    slider(page, "minDiscount", "Минимальная скидка",
-      "Лот должен быть дешевле опорной цены минимум на столько процентов.", 10, 90, 5, text("%d%%"), scaled(0.01))
-    slider(page, "minProfit", "Минимальная прибыль",
-      "Сделки с ожидаемой прибылью меньше этой суммы не показываются.", 0, 500, 10, text("%d с"), scaled(100))
-    slider(page, "maxCost", "Максимальная сумма выкупа",
-      "Лимит на выкуп всей дешёвой группы лотов одного предмета.", 1, #COST_STEPS, 1,
-      function(step)
-        local copper = stepToCost(step)
-        if copper >= 10000 then return ("%d з"):format(copper / 10000) end
-        return ("%d с"):format(copper / 100)
-      end, costToStep, stepToCost)
-    slider(page, "maxLots", "Максимум лотов под выкуп",
-      "Сделки, где дешёвая группа больше стольких лотов, не показываются.", 1, 50, 1, text("%d"))
-    slider(page, "outlierFactor", "Отсечение дорогих лотов",
-      "Лоты дороже стольких медиан не считаются конкурентами.", 2, 20, 1, text("×%d"))
-    levelSlider(page, "minLevel")
-    local qualities = {}
-    for quality = 1, 4 do qualities[quality] = { quality, _G["ITEM_QUALITY" .. quality .. "_DESC"] } end
-    dropdown(page, "minQuality", "Минимальное качество", "Предметы ниже этого качества не показываются.", qualities)
-  end,
-  function(page) -- «Торговцы»
-    slider(page, "vendorMinProfit", "Минимальная прибыль",
-      "Прибыль с одной закупки (стака) не меньше этой суммы.", 0, 200, 5, text("%d с"), scaled(100))
-    levelSlider(page, "vendorMinLevel")
-    checkbox(page, "vendorOnlyZone", "Только текущая зона",
-      "Показывать только товары торговцев из зоны, где сейчас персонаж.")
-  end,
-  function(page) -- «Сдать торговцу»
-    slider(page, "sellMinProfit", "Минимальная прибыль",
-      "Прибыль с выкупа всех лотов предмета, которые дешевле цены торговца, не меньше этой суммы.",
-      0, 200, 5, text("%d с"), scaled(100))
-  end,
-}
-
--- Всплывающее окно справа от главного: настройки текущей вкладки и общие внизу.
-local function createSettings(f)
-  local p = CreateFrame("Frame", "GoldalionSettingsFrame", f, "ButtonFrameTemplate")
+-- Всплывающие окна справа от главного: настройки и график, видно одно из двух.
+local function popup(f, name, height)
+  local p = CreateFrame("Frame", name, f, "ButtonFrameTemplate")
   ButtonFrameTemplate_HidePortrait(p)
   ButtonFrameTemplate_HideButtonBar(p)
-  p:SetSize(260, 460)
+  p:SetSize(POPUP_WIDTH, height)
   p:SetPoint("TOPLEFT", f, "TOPRIGHT", 2, 0)
   p:EnableMouse(true)
   p:Hide()
-  tinsert(UISpecialFrames, "GoldalionSettingsFrame")
+  tinsert(UISpecialFrames, name)
+  local page = CreateFrame("Frame", nil, p)
+  page:SetPoint("TOPLEFT", p.Inset, "TOPLEFT", 14, -12)
+  page:SetPoint("BOTTOMRIGHT", p.Inset, "BOTTOMRIGHT", -8, 8)
+  page.y = 0
+  return p, page
+end
 
-  local function page()
-    local frame = CreateFrame("Frame", nil, p)
-    frame:SetPoint("TOPLEFT", p.Inset, "TOPLEFT", 14, -12)
-    frame:SetPoint("BOTTOMRIGHT", p.Inset, "BOTTOMRIGHT", -8, 8)
-    frame.y = 0
-    return frame
+local function createSettings(f)
+  local p, page = popup(f, "GoldalionSettingsFrame", 480)
+  p:SetTitle("Настройки")
+  slider(page, "minDiscount", "Дешевле среднего минимум на",
+    "Выкупаются лоты, которые дешевле средней цены хотя бы на столько процентов.", 5, 60, 5,
+    text("%d%%"), scaled(0.01))
+  slider(page, "windowDays", "Среднее за дней",
+    "За сколько прошлых дней считается средняя цена. Сегодняшний день не считается.", 7, ns.KEEP_DAYS, 1, text("%d"))
+  slider(page, "minDays", "Минимум дней с ценой",
+    "Предмет должен был быть на аукционе хотя бы столько дней из этого окна: и статистика надёжнее, и продать будет проще.",
+    2, ns.KEEP_DAYS, 1, text("%d"))
+  slider(page, "maxCost", "Бюджет на предмет",
+    "Сколько тратить на выкуп одного предмета. Складываемое можно купить частично.", 1, #COST_STEPS, 1,
+    costLabel, costToStep, stepToCost)
+  slider(page, "minStackValue", "Полный стак не дешевле",
+    "Средняя цена × размер стака. Отсекает копеечное, но ткань и рыбу, которые дорогие стаком, оставляет. Для несклада — цена штуки.",
+    1, #COST_STEPS, 1, costLabel, costToStep, stepToCost)
+  slider(page, "suffixMinLevel", "Вещи с суффиксом: уровень от",
+    "Экипировка со случайным суффиксом («…медведя») сохраняется в истории, только если требуемый уровень не ниже этого. Применяется со следующего скана.",
+    0, 60, 1, anyLevel)
+  slider(page, "remindHours", "Напоминать о скане через",
+    "При открытии аукциона аддон пишет, сколько прошло с последнего скана, и предупреждает, если больше стольких часов.",
+    1, 24, 1, text("%d ч"))
+  checkbox(page, "openWithAuction", "Открывать вместе с аукционом", "Показывать окно Goldalion при открытии аукциона.")
+  return p
+end
+
+---------------------------------------------------------------- график
+
+local function createChart(f)
+  local p, page = popup(f, "GoldalionChartFrame", 330)
+  local info = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  info:SetPoint("TOPLEFT")
+  info:SetWidth(CHART_W)
+  info:SetJustifyH("LEFT")
+  info:SetSpacing(2)
+
+  local area = CreateFrame("Frame", nil, page)
+  area:SetSize(CHART_W, CHART_H)
+  area:SetPoint("BOTTOMLEFT", 0, 16)
+  local bg = area:CreateTexture(nil, "BACKGROUND")
+  bg:SetAllPoints()
+  bg:SetColorTexture(0, 0, 0, 0.35)
+  local band = area:CreateTexture(nil, "BORDER") -- среднее ± σ
+  band:SetColorTexture(1, 1, 1, 0.08)
+  local meanLine = area:CreateLine(nil, "ARTWORK")
+  meanLine:SetThickness(1)
+  meanLine:SetColorTexture(1, 1, 1, 0.6)
+
+  local function label(point, x, y)
+    local fs = area:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    fs:SetPoint(point, area, point, x, y)
+    return fs
+  end
+  local hiText, loText = label("TOPLEFT", 2, -2), label("BOTTOMLEFT", 2, 2)
+  local firstDate, lastDate = label("BOTTOMLEFT", 0, -14), label("BOTTOMRIGHT", 0, -14)
+
+  -- Линии и точки переиспользуются между предметами; лишние прячутся.
+  local pools = { market = {}, min = {} }
+  local COLORS = { market = { 1, 0.82, 0 }, min = { 0.6, 0.6, 0.6 } }
+  local function element(kind, i, isDot)
+    local pool = pools[kind]
+    local index = isDot and -i or i
+    if not pool[index] then
+      local c = COLORS[kind]
+      if isDot then
+        pool[index] = area:CreateTexture(nil, "OVERLAY")
+        pool[index]:SetSize(4, 4)
+      else
+        pool[index] = area:CreateLine(nil, "ARTWORK")
+        pool[index]:SetThickness(kind == "market" and 2 or 1)
+      end
+      pool[index]:SetColorTexture(c[1], c[2], c[3])
+    end
+    pool[index]:Show()
+    return pool[index]
   end
 
-  local pages = {}
-  for id, build in ipairs(SETTINGS_PAGES) do
-    pages[id] = page()
-    build(pages[id])
+  local function dayLabel(day)
+    return date("%d.%m", day * 86400 + 43200)
   end
-  local common = page()
-  common:ClearAllPoints()
-  common:SetPoint("BOTTOMLEFT", p.Inset, "BOTTOMLEFT", 14, 8)
-  common:SetSize(220, 26)
-  checkbox(common, "openWithAuction", "Открывать вместе с аукционом", "Показывать окно Goldalion при открытии аукциона.")
 
-  function p.showPage(id)
-    p:SetTitle("Настройки: " .. TABS[id])
-    for i, frame in ipairs(pages) do frame:SetShown(i == id) end
+  function ns.showChart(key, link)
+    local points, today = ns.history()[key] or {}, ns.today()
+    local stats = ns.stats(points, today, ns.opts.windowDays)
+    p:SetTitle(link:match("%[(.-)%]") or "")
+
+    local lines, last = {}, #points - 3
+    if last >= 1 and points[last] == today then
+      local now = points[last + 2]
+      lines[#lines + 1] = ("Сегодня: мин %s, рыночная %s, штук %d"):format(
+        ns.money(points[last + 1]), ns.money(now), points[last + 3])
+      if stats then
+        local dev = ("Отклонение рыночной: %s"):format(percent(now / stats.mean - 1))
+        if stats.sd > 0 then dev = dev .. (" (%+.1fσ)"):format((now - stats.mean) / stats.sd) end
+        lines[#lines + 1] = dev
+      end
+    else
+      lines[#lines + 1] = "Сегодня скана с этим предметом не было."
+    end
+    if stats then
+      lines[#lines + 1] = ("За %d дн. (с ценой %d): среднее %s, мин %s, σ %s (%.0f%%)"):format(
+        ns.opts.windowDays, stats.days, ns.money(stats.mean), ns.money(stats.min), ns.money(stats.sd),
+        stats.sd / stats.mean * 100)
+    else
+      lines[#lines + 1] = "Прошлых дней в истории нет."
+    end
+    lines[#lines + 1] = "|cffffd100— рыночная|r  |cff999999— минимум|r  |cffffffff— среднее ± σ|r"
+    info:SetText(table.concat(lines, "\n"))
+
+    for _, pool in pairs(pools) do
+      for _, region in pairs(pool) do region:Hide() end
+    end
+    band:Hide()
+    meanLine:Hide()
+    local lo, hi = math.huge, 0
+    for i = 1, #points, 4 do
+      lo, hi = math.min(lo, points[i + 1]), math.max(hi, points[i + 2])
+    end
+    if stats then lo, hi = math.min(lo, stats.mean - stats.sd), math.max(hi, stats.mean + stats.sd) end
+    if #points == 0 then lo, hi = 0, 1 end
+    lo = math.max(0, lo)
+    if hi <= lo then hi = lo + 1 end
+    local first = today - ns.KEEP_DAYS + 1
+    local function x(day) return (day - first) / (ns.KEEP_DAYS - 1) * CHART_W end
+    local function y(price) return (math.min(math.max(price, lo), hi) - lo) / (hi - lo) * CHART_H end
+    hiText:SetText(ns.money(hi))
+    loText:SetText(ns.money(lo))
+    firstDate:SetText(dayLabel(first))
+    lastDate:SetText(dayLabel(today))
+
+    if stats then
+      band:SetPoint("BOTTOMLEFT", area, "BOTTOMLEFT", 0, y(stats.mean - stats.sd))
+      band:SetPoint("TOPRIGHT", area, "BOTTOMRIGHT", 0, math.max(y(stats.mean + stats.sd), y(stats.mean - stats.sd) + 1))
+      band:Show()
+      meanLine:SetStartPoint("BOTTOMLEFT", area, 0, y(stats.mean))
+      meanLine:SetEndPoint("BOTTOMLEFT", area, CHART_W, y(stats.mean))
+      meanLine:Show()
+    end
+    for kind, offset in pairs({ min = 1, market = 2 }) do
+      local n = 0
+      for i = 1, #points, 4 do
+        n = n + 1
+        local px, py = x(points[i]), y(points[i + offset])
+        element(kind, n, true):SetPoint("CENTER", area, "BOTTOMLEFT", px, py)
+        if i > 1 then
+          local line = element(kind, n - 1)
+          line:SetStartPoint("BOTTOMLEFT", area, x(points[i - 4]), y(points[i - 4 + offset]))
+          line:SetEndPoint("BOTTOMLEFT", area, px, py)
+        end
+      end
+    end
+    p.otherPopup:Hide()
+    p:Show()
   end
   return p
 end
@@ -333,7 +406,7 @@ function ns.initUI()
   local f = CreateFrame("Frame", "GoldalionFrame", UIParent, "ButtonFrameTemplate")
   ButtonFrameTemplate_HidePortrait(f)
   ButtonFrameTemplate_HideButtonBar(f)
-  f:SetTitle("Goldalion — выгодные лоты")
+  f:SetTitle("Goldalion — дешевле среднего")
   f:SetSize(width, 460)
   f:SetPoint("CENTER")
   f:SetToplevel(true)
@@ -360,8 +433,12 @@ function ns.initUI()
   settingsButton:SetSize(100, 22)
   settingsButton:SetPoint("TOPRIGHT", -12, -28)
   settingsButton:SetText("Настройки")
-  local settings = createSettings(f)
-  settingsButton:SetScript("OnClick", function() settings:SetShown(not settings:IsShown()) end)
+  local settings, chart = createSettings(f), createChart(f)
+  chart.otherPopup = settings
+  settingsButton:SetScript("OnClick", function()
+    chart:Hide()
+    settings:SetShown(not settings:IsShown())
+  end)
 
   local status = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   status:SetPoint("LEFT", scanButton, "RIGHT", 10, 0)
@@ -399,12 +476,11 @@ function ns.initUI()
     if sortDesc then arrow:SetTexCoord(0, 1, 0, 1) else arrow:SetTexCoord(0, 1, 1, 0) end
   end
 
-  -- Новая колонка сортируется по убыванию, текстовая — по возрастанию.
   function ns.sortBy(key)
     if key == sortKey then
       sortDesc = not sortDesc
     else
-      sortKey, sortDesc = key, key ~= "name" and key ~= "reason"
+      sortKey, sortDesc = key, not ASCENDING[key]
     end
     showArrow()
     ns.refresh(true)
@@ -419,46 +495,30 @@ function ns.initUI()
     local text = button:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     text:SetPoint(align) -- без ширины: стрелка прижимается к самому тексту
     text:SetJustifyH(align)
+    text:SetText(column[4])
     button:SetScript("OnClick", function() ns.sortBy(key) end)
     headerTexts[key] = text
     x = x + column[2] + CELL_GAP
   end
+  showArrow()
 
   local empty = f:CreateFontString(nil, "OVERLAY", "GameFontDisable")
   empty:SetPoint("CENTER", f.Inset)
+  empty:SetWidth(width - 80)
 
   function ns.refresh(dealsChanged)
     if not f:IsShown() then return end
     status:SetText(ns.status or idleStatus())
     scanButton:SetEnabled(ns.auctionOpen == true and ns.scanning == nil)
     if dealsChanged then
-      local deals = visibleDeals()
+      local deals = ns.db.deals
       sortDeals(deals)
       scrollBox:SetDataProvider(CreateDataProvider(deals))
       empty:SetShown(#deals == 0)
-      empty:SetText(tab == VENDOR_TAB and not next(ns.db.vendor) and not LibQuestieDB
-        and "Открой окно любого торговца: аддон запомнит его товары и цены." or "Сделок нет")
+      empty:SetText(("Предметов дешевле среднего нет. Нужна история минимум за %d дн.: сканируй раз в день.")
+        :format(ns.opts.minDays))
     end
   end
-
-  -- Вкладки под окном: у каждой свой список сделок и свои заголовки колонок.
-  for id, title in ipairs(TABS) do
-    local button = CreateFrame("Button", "GoldalionFrameTab" .. id, f, "PanelTabButtonTemplate", id)
-    button:SetText(title)
-    button:SetScript("OnClick", function() ns.selectTab(id) end)
-    if id == 1 then button:SetPoint("TOPLEFT", f, "BOTTOMLEFT", 11, 2) end
-  end
-  PanelTemplates_SetNumTabs(f, #TABS)
-
-  function ns.selectTab(id)
-    tab, ns.db.tab = id, id
-    PanelTemplates_SetTab(f, id)
-    settings.showPage(id)
-    for _, column in ipairs(COLUMNS) do headerTexts[column[1]]:SetText(column[3 + id]) end
-    showArrow()
-    ns.refresh(true)
-  end
-  ns.selectTab(ns.db.tab or 1)
 
   function ns.toggleUI(show)
     if show == nil then show = not f:IsShown() end
