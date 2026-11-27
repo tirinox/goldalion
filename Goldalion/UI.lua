@@ -1,4 +1,4 @@
--- Главное окно со списком предметов дешевле среднего, окно графика цены (клик по строке),
+-- Главное окно со списком предметов дешевле обычной цены, окно графика цены (клик по строке),
 -- окно настроек и строка истории в подсказке любого предмета.
 
 local _, ns = ...
@@ -9,7 +9,7 @@ local FIRST_CELL_X = 28 -- место под иконку
 local COLUMNS = { -- ключ, ширина, выравнивание, заголовок
   { "name", 220, "LEFT", "Предмет" },
   { "price", 75, "RIGHT", "Цена" },
-  { "mean", 75, "RIGHT", "Среднее" },
+  { "ref", 75, "RIGHT", "Обычная" },
   { "dev", 50, "RIGHT", "Откл." },
   { "units", 45, "RIGHT", "Штук" },
   { "cost", 75, "RIGHT", "Выкуп" },
@@ -73,7 +73,7 @@ local function initRow(row, deal)
   local cells = row.cells
   cells.name:SetText(deal.link)
   cells.price:SetText(ns.money(deal.price))
-  cells.mean:SetText(ns.money(deal.mean))
+  cells.ref:SetText(ns.money(deal.ref))
   cells.dev:SetText(percent(deal.dev))
   cells.units:SetText(deal.units)
   cells.cost:SetText(ns.money(deal.cost))
@@ -102,7 +102,7 @@ end
 local function idleStatus()
   local last = ns.db.lastScan
   if not last then return "Открой аукцион и нажми «Сканировать»." end
-  local text = ("Аукцион %s. Скан %s назад: лотов %d, предметов %d, дешевле среднего %d."):format(
+  local text = ("Аукцион %s. Скан %s назад: лотов %d, предметов %d, дешевле обычной цены %d."):format(
     ns.MARKET_NAMES[ns.market()] or ns.market(), ns.ago(time() - last.time), last.lots, last.items, #ns.db.deals)
   if not ns.scan then text = text .. " Список с прошлого сеанса." end
   if ns.scanStale() then text = "|cffff6060" .. text .. "|r" end
@@ -120,7 +120,7 @@ local function addHistoryLine(tooltip)
   if not stats then return end
   local market = ns.market() == "Neutral" and "нейтр., " or ""
   tooltip:AddDoubleLine(("Goldalion, %s%d дн."):format(market, stats.days),
-    ("среднее %s, мин %s"):format(ns.money(stats.mean), ns.money(stats.min)), 1, 0.82, 0, 1, 1, 1)
+    ("обычная %s, мин %s"):format(ns.money(stats.ref), ns.money(stats.min)), 1, 0.82, 0, 1, 1, 1)
 end
 
 if TooltipDataProcessor then
@@ -241,21 +241,24 @@ local function popup(f, name, height)
 end
 
 local function createSettings(f)
-  local p, page = popup(f, "GoldalionSettingsFrame", 480)
+  local p, page = popup(f, "GoldalionSettingsFrame", 526)
   p:SetTitle("Настройки")
-  slider(page, "minDiscount", "Дешевле среднего минимум на",
-    "Выкупаются лоты, которые дешевле средней цены хотя бы на столько процентов.", 5, 60, 5,
+  slider(page, "minDiscount", "Дешевле обычной цены минимум на",
+    "Обычная цена — медиана рыночной за окно, но не выше вчерашней. Выкупаются лоты, которые дешевле её хотя бы на столько процентов.", 5, 60, 5,
     text("%d%%"), scaled(0.01))
-  slider(page, "windowDays", "Среднее за дней",
-    "За сколько прошлых дней считается средняя цена. Сегодняшний день не считается.", 7, ns.KEEP_DAYS, 1, text("%d"))
+  slider(page, "windowDays", "Обычная цена за дней",
+    "За сколько прошлых дней считается обычная цена. Сегодняшний день не считается.", 7, ns.KEEP_DAYS, 1, text("%d"))
   slider(page, "minDays", "Минимум дней с ценой",
     "Предмет должен был быть на аукционе хотя бы столько дней из этого окна: и статистика надёжнее, и продать будет проще.",
     2, ns.KEEP_DAYS, 1, text("%d"))
+  slider(page, "minQty", "Штук на аукционе не меньше",
+    "Столько штук должно было быть выставлено в каждый день окна. Отсекает неликвид: одиночную вещь, которая висит по одной цене и не продаётся.",
+    1, 50, 1, text("%d"))
   slider(page, "maxCost", "Бюджет на предмет",
     "Сколько тратить на выкуп одного предмета. Складываемое можно купить частично.", 1, #COST_STEPS, 1,
     costLabel, costToStep, stepToCost)
   slider(page, "minStackValue", "Полный стак не дешевле",
-    "Средняя цена × размер стака. Отсекает копеечное, но ткань и рыбу, которые дорогие стаком, оставляет. Для несклада — цена штуки.",
+    "Обычная цена × размер стака. Отсекает копеечное, но ткань и рыбу, которые дорогие стаком, оставляет. Для несклада — цена штуки.",
     1, #COST_STEPS, 1, costLabel, costToStep, stepToCost)
   slider(page, "suffixMinLevel", "Вещи с суффиксом: уровень от",
     "Экипировка со случайным суффиксом («…медведя») сохраняется в истории, только если требуемый уровень не ниже этого. Применяется со следующего скана.",
@@ -285,9 +288,9 @@ local function createChart(f)
   bg:SetColorTexture(0, 0, 0, 0.35)
   local band = area:CreateTexture(nil, "BORDER") -- среднее ± σ
   band:SetColorTexture(1, 1, 1, 0.08)
-  local meanLine = area:CreateLine(nil, "ARTWORK")
-  meanLine:SetThickness(1)
-  meanLine:SetColorTexture(1, 1, 1, 0.6)
+  local refLine = area:CreateLine(nil, "ARTWORK")
+  refLine:SetThickness(1)
+  refLine:SetColorTexture(1, 1, 1, 0.6)
 
   local function label(point, x, y)
     local fs = area:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
@@ -333,33 +336,35 @@ local function createChart(f)
       lines[#lines + 1] = ("Сегодня: мин %s, рыночная %s, штук %d"):format(
         ns.money(points[last + 1]), ns.money(now), points[last + 3])
       if stats then
-        local dev = ("Отклонение рыночной: %s"):format(percent(now / stats.mean - 1))
-        if stats.sd > 0 then dev = dev .. (" (%+.1fσ)"):format((now - stats.mean) / stats.sd) end
+        local dev = ("Отклонение рыночной: %s"):format(percent(now / stats.ref - 1))
+        if stats.sd > 0 then dev = dev .. (" (%+.1fσ)"):format((now - stats.ref) / stats.sd) end
         lines[#lines + 1] = dev
       end
     else
       lines[#lines + 1] = "Сегодня скана с этим предметом не было."
     end
     if stats then
-      lines[#lines + 1] = ("За %d дн. (с ценой %d): среднее %s, мин %s, σ %s (%.0f%%)"):format(
-        ns.opts.windowDays, stats.days, ns.money(stats.mean), ns.money(stats.min), ns.money(stats.sd),
-        stats.sd / stats.mean * 100)
+      lines[#lines + 1] = ("За %d дн. (с ценой %d): обычная %s, медиана %s, мин %s, σ %s (%.0f%%)"):format(
+        ns.opts.windowDays, stats.days, ns.money(stats.ref), ns.money(stats.median), ns.money(stats.min),
+        ns.money(stats.sd), stats.sd / stats.mean * 100)
+      local reason = ns.rejectReason(stats, ns.opts)
+      if reason then lines[#lines + 1] = "|cffff6060Не для перепродажи: " .. reason .. "|r" end
     else
       lines[#lines + 1] = "Прошлых дней в истории нет."
     end
-    lines[#lines + 1] = "|cffffd100— рыночная|r  |cff999999— минимум|r  |cffffffff— среднее ± σ|r"
+    lines[#lines + 1] = "|cffffd100— рыночная|r  |cff999999— минимум|r  |cffffffff— обычная ± σ|r"
     info:SetText(table.concat(lines, "\n"))
 
     for _, pool in pairs(pools) do
       for _, region in pairs(pool) do region:Hide() end
     end
     band:Hide()
-    meanLine:Hide()
+    refLine:Hide()
     local lo, hi = math.huge, 0
     for i = 1, #points, 4 do
       lo, hi = math.min(lo, points[i + 1]), math.max(hi, points[i + 2])
     end
-    if stats then lo, hi = math.min(lo, stats.mean - stats.sd), math.max(hi, stats.mean + stats.sd) end
+    if stats then lo, hi = math.min(lo, stats.ref - stats.sd), math.max(hi, stats.ref + stats.sd) end
     if #points == 0 then lo, hi = 0, 1 end
     lo = math.max(0, lo)
     if hi <= lo then hi = lo + 1 end
@@ -372,12 +377,12 @@ local function createChart(f)
     lastDate:SetText(dayLabel(today))
 
     if stats then
-      band:SetPoint("BOTTOMLEFT", area, "BOTTOMLEFT", 0, y(stats.mean - stats.sd))
-      band:SetPoint("TOPRIGHT", area, "BOTTOMRIGHT", 0, math.max(y(stats.mean + stats.sd), y(stats.mean - stats.sd) + 1))
+      band:SetPoint("BOTTOMLEFT", area, "BOTTOMLEFT", 0, y(stats.ref - stats.sd))
+      band:SetPoint("TOPRIGHT", area, "BOTTOMRIGHT", 0, math.max(y(stats.ref + stats.sd), y(stats.ref - stats.sd) + 1))
       band:Show()
-      meanLine:SetStartPoint("BOTTOMLEFT", area, 0, y(stats.mean))
-      meanLine:SetEndPoint("BOTTOMLEFT", area, CHART_W, y(stats.mean))
-      meanLine:Show()
+      refLine:SetStartPoint("BOTTOMLEFT", area, 0, y(stats.ref))
+      refLine:SetEndPoint("BOTTOMLEFT", area, CHART_W, y(stats.ref))
+      refLine:Show()
     end
     for kind, offset in pairs({ min = 1, market = 2 }) do
       local n = 0
@@ -407,7 +412,7 @@ function ns.initUI()
   local f = CreateFrame("Frame", "GoldalionFrame", UIParent, "ButtonFrameTemplate")
   ButtonFrameTemplate_HidePortrait(f)
   ButtonFrameTemplate_HideButtonBar(f)
-  f:SetTitle("Goldalion — дешевле среднего")
+  f:SetTitle("Goldalion — дешевле обычной цены")
   f:SetSize(width, 460)
   f:SetPoint("CENTER")
   f:SetToplevel(true)
@@ -516,7 +521,7 @@ function ns.initUI()
       sortDeals(deals)
       scrollBox:SetDataProvider(CreateDataProvider(deals))
       empty:SetShown(#deals == 0)
-      empty:SetText(("Предметов дешевле среднего нет. Нужна история минимум за %d дн.: сканируй раз в день.")
+      empty:SetText(("Предметов дешевле обычной цены нет. Нужна история минимум за %d дн.: сканируй раз в день.")
         :format(ns.opts.minDays))
     end
   end

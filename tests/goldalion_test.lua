@@ -32,28 +32,52 @@ for _, day in ipairs({ 1, 5, 6, 7, 8 }) do
   ns.addPoint(points, day, market - 50, market, 1)
 end
 local s = ns.stats(points, 8, 4) -- окно: дни 4–7
-assert(s.days == 3 and s.mean == 500 and s.min == 350)
+assert(s.days == 3 and s.mean == 500 and s.min == 350 and s.median == 500 and s.ref == 500)
+assert(s.minQty == 1 and s.spread == 1.5 and not s.falling)
 assert(math.abs(s.sd - math.sqrt(20000 / 3)) < 1e-9)
 assert(ns.stats(points, 2, 0) == nil and ns.stats(nil, 8, 14) == nil)
 
--- Сделка: среднее 5 с, порог 4 с; 10 штук по 3 с выкупаются, лоты по 5 с — нет.
-local stats = { days = 5, mean = 500, sd = 0, min = 500 }
+-- Медиана не замечает разового скачка в 50 раз, а среднее улетает.
+local function history(markets, qty)
+  local p = {}
+  for day, market in ipairs(markets) do ns.addPoint(p, day, market, market, qty or 40) end
+  return ns.stats(p, #markets + 1, 14)
+end
+s = history({ 100, 100, 5000, 100, 100 })
+assert(s.median == 100 and s.mean == 1080 and s.spread == 50)
+assert(ns.rejectReason(s, opts) == "цена скачет больше чем в 3 раза")
+-- Обычная цена не выше вчерашней; ровная цена годится.
+assert(history({ 400, 500, 500, 500, 300 }).ref == 300)
+assert(ns.rejectReason(history({ 400, 500, 450, 500, 420 }), opts) == nil)
+-- Падает день за днём (шкура 31,5 → 29 → 26 → 23 з) — не берём; колебания — берём.
+assert(history({ 3150, 3150, 2900, 2600, 2300 }).falling)
+assert(not history({ 396, 239, 424, 355 }).falling)
+-- Неликвид: в один из дней было меньше 8 штук.
+assert(ns.rejectReason(history({ 500, 500, 500, 500, 500 }, 3), opts) == "бывало меньше 8 шт. на аукционе")
+assert(ns.rejectReason(history({ 500, 500, 500, 500 }), opts) == "мало дней истории")
+
+-- Сделка: обычная цена 5 с, порог 4 с; 10 штук по 3 с выкупаются, лоты по 5 с — нет.
+local function deal(days, ref) return { days = days, ref = ref, minQty = 40, spread = 1, falling = false } end
+local stats = deal(5, 500)
 local d = ns.findDeal({ { price = 300, count = 10 }, { price = 500, count = 40 } }, stats, 20, opts)
-assert(d.units == 10 and d.cost == 3000 and d.price == 300 and d.mean == 500)
+assert(d.units == 10 and d.cost == 3000 and d.price == 300 and d.ref == 500)
 assert(d.profit == 10 * 500 * 0.95 - 3000 and math.abs(d.dev + 0.4) < 1e-9)
 -- Ровно на пороге — выкупается; дороже порога — нет.
 assert(ns.findDeal({ { price = 400, count = 1 } }, stats, 20, opts).units == 1)
 assert(ns.findDeal({ { price = 401, count = 1 } }, stats, 20, opts) == nil)
 -- Мало дней истории.
-assert(ns.findDeal({ { price = 300, count = 1 } }, { days = 4, mean = 500, sd = 0, min = 500 }, 20, opts) == nil)
--- Стак по средней дешевле 50 с: 20 × 2 с = 40 с — мимо; у несклада считается штука.
-assert(ns.findDeal({ { price = 100, count = 20 } }, { days = 5, mean = 200, sd = 0, min = 200 }, 20, opts) == nil)
-assert(ns.findDeal({ { price = 3000, count = 1 } }, { days = 5, mean = 4000, sd = 0, min = 4000 }, 1, opts) == nil)
+assert(ns.findDeal({ { price = 300, count = 1 } }, deal(4, 500), 20, opts) == nil)
+-- Лот дешевле обычной цены больше чем в 6 раз пропускается, следующий берётся.
+d = ns.findDeal({ { price = 50, count = 1 }, { price = 300, count = 2 } }, stats, 20, opts)
+assert(d.units == 2 and d.price == 300 and d.cost == 600)
+-- Стак по обычной цене дешевле 50 с: 20 × 2 с = 40 с — мимо; у несклада считается штука.
+assert(ns.findDeal({ { price = 100, count = 20 } }, deal(5, 200), 20, opts) == nil)
+assert(ns.findDeal({ { price = 3000, count = 1 } }, deal(5, 4000), 1, opts) == nil)
 -- Бюджет: стак покупается частично, дорогой несклад не влезает целиком — сделки нет.
 local tight = setmetatable({ maxCost = 1000 }, { __index = opts })
 d = ns.findDeal({ { price = 300, count = 10 } }, stats, 20, tight)
 assert(d.units == 3 and d.cost == 900)
-assert(ns.findDeal({ { price = 3000, count = 1 } }, { days = 5, mean = 9000, sd = 0, min = 9000 }, 1, tight) == nil)
+assert(ns.findDeal({ { price = 3000, count = 1 } }, deal(5, 9000), 1, tight) == nil)
 
 assert(ns.ago(59) == "0 мин" and ns.ago(9 * 3600 + 300) == "9 ч 5 мин" and ns.ago(51 * 3600) == "2 дн 3 ч")
 
@@ -166,6 +190,7 @@ local db = GoldalionDB
 assert(db.version == 2 and next(db.history) == nil and ns.opts.minDiscount == 0.2)
 local controls = ns.settingControls
 assert(controls.minDiscount.get() == 20 and controls.maxCost.get() == 6 and controls.minStackValue.get() == 3)
+assert(controls.minQty.get() == 8)
 
 ns.startScan()
 assert(ns.scanning == nil, "без открытого аукциона скан не стартует")
@@ -219,6 +244,9 @@ AUCTIONS[#AUCTIONS + 1] = { "Магическая ткань", 10, 1, 3000, 502,
 AUCTIONS[2][4], AUCTIONS[3][4] = 12000, 9000
 AUCTIONS[5][4], AUCTIONS[6][4] = 1000, 1000
 scanDay()
+assert(#db.deals == 1 and db.deals[1].key == "502:Магическая ткань", "пояс один на аукционе — неликвид")
+controls.minQty.set(1)
+runTimers()
 assert(#db.deals == 2, "ожидались ткань и пояс, получено " .. #db.deals)
 local belt, mage = db.deals[1], db.deals[2]
 assert(belt.link:find("Пояс медведя", 1, true) and belt.cost == 12000 and belt.profit == 19000 - 12000)
@@ -252,7 +280,7 @@ local added
 local tooltip = { AddDoubleLine = function(_, left, right) added = right end }
 tooltipLink = link(502, "Магическая ткань")
 tooltipHook(tooltip)
-assert(added == "среднее 500, мин 500")
+assert(added == "обычная 500, мин 500")
 added, tooltipLink = nil, link(999, "Нет истории")
 tooltipHook(tooltip)
 assert(added == nil)

@@ -1,4 +1,4 @@
--- История цен и поиск предметов дешевле среднего: правила в docs/requirements.md.
+-- История цен и поиск предметов дешевле обычной цены: правила в docs/requirements.md.
 -- Чистая логика без API игры, проверяется в tests/goldalion_test.lua.
 
 local _, ns = ...
@@ -6,9 +6,10 @@ local _, ns = ...
 -- Значения по умолчанию, цены в меди. После загрузки ns.opts — сохранённые настройки
 -- игрока, а эта таблица остаётся в ns.defaults.
 ns.opts = {
-  minDiscount = 0.2,        -- лот дешевле среднего минимум на 20%
-  windowDays = 14,          -- за сколько прошлых дней считается среднее
+  minDiscount = 0.2,        -- лот дешевле обычной цены минимум на 20%
+  windowDays = 14,          -- за сколько прошлых дней считается обычная цена
   minDays = 5,              -- столько дней окна у предмета должна быть цена
+  minQty = 8,               -- столько штук было на аукционе в каждый из этих дней
   maxCost = 5 * 10000,      -- бюджет на выкуп одного предмета: 5 з
   minStackValue = 50 * 100, -- полный стак по средней цене стоит не меньше 50 с
   suffixMinLevel = 30,      -- вещи со случайным суффиксом сохраняются от этого требуемого уровня
@@ -20,6 +21,8 @@ ns.opts = {
 
 ns.KEEP_DAYS = 30     -- столько дней истории хранится и рисуется на графике
 local MARKET_SHARE = 0.2 -- рыночная цена — средняя по самым дешёвым 20% штук
+local MAX_SPREAD = 3     -- рыночная цена в окне различается больше чем в 3 раза — история шумная
+local MAX_DROP = 6       -- лот дешевле обычной цены больше чем в 6 раз — ошибка или обвал, не берём
 
 function ns.today()
   return math.floor(time() / 86400)
@@ -68,42 +71,68 @@ function ns.prunePoints(points, firstDay)
   return kept
 end
 
+-- Цена падает день за днём: из последних четырёх дней снижалась хотя бы дважды и всего больше чем на 20%.
+local function falling(markets)
+  local first, drops = math.max(1, #markets - 3), 0
+  for i = first + 1, #markets do
+    if markets[i] < markets[i - 1] * 0.97 then drops = drops + 1 end
+  end
+  return drops >= 2 and markets[#markets] < markets[first] * 0.8
+end
+
 -- Рыночная цена за дни [today − window, today): сегодняшний день не считается, чтобы
--- текущая цена сравнивалась с прошлыми. { days, mean, sd, min } или nil, если дней нет.
+-- текущая цена сравнивалась с прошлыми. nil, если дней нет. Поля: days, mean, sd, min (минимум
+-- минимальных), minQty (меньше всего штук за день), median, ref (обычная цена: медиана, но не выше
+-- вчерашней), spread (наибольшая / наименьшая), falling.
 function ns.stats(points, today, window)
-  local n, sum, squares, low = 0, 0, 0, nil
+  local markets, sum, squares, low, minQty = {}, 0, 0, math.huge, math.huge
   for i = 1, #(points or {}), 4 do
     local day = points[i]
     if day < today and day >= today - window then
       local market = points[i + 2]
-      n, sum, squares = n + 1, sum + market, squares + market * market
-      if not low or points[i + 1] < low then low = points[i + 1] end
+      markets[#markets + 1] = market
+      sum, squares = sum + market, squares + market * market
+      low, minQty = math.min(low, points[i + 1]), math.min(minQty, points[i + 3])
     end
   end
+  local n = #markets
   if n == 0 then return nil end
-  local mean = sum / n
-  return { days = n, mean = mean, sd = math.sqrt(math.max(0, squares / n - mean * mean)), min = low }
+  local mean, last, isFalling = sum / n, markets[n], falling(markets)
+  table.sort(markets)
+  local median = n % 2 == 1 and markets[(n + 1) / 2] or (markets[n / 2] + markets[n / 2 + 1]) / 2
+  return { days = n, mean = mean, sd = math.sqrt(math.max(0, squares / n - mean * mean)), min = low,
+           minQty = minQty, median = median, ref = math.min(median, last),
+           spread = markets[n] / markets[1], falling = isFalling }
+end
+
+-- Почему предмет не годится для перепродажи, или nil, если годится.
+function ns.rejectReason(stats, opts)
+  if not stats or stats.days < opts.minDays then return "мало дней истории" end
+  if stats.minQty < opts.minQty then return ("бывало меньше %d шт. на аукционе"):format(opts.minQty) end
+  if stats.spread > MAX_SPREAD then return ("цена скачет больше чем в %d раза"):format(MAX_SPREAD) end
+  if stats.falling then return "цена падает день за днём" end
 end
 
 -- lots отсортированы по цене за штуку; stats — из ns.stats; stack — размер полного стака.
--- Выкупаются лоты не дороже среднего × (1 − скидка), пока хватает бюджета; стак можно
+-- Выкупаются лоты не дороже обычной цены × (1 − скидка), пока хватает бюджета; стак можно
 -- купить частично (на аукционе Forever складываемое — товары, покупается любое количество).
--- Возвращает { price, mean, sd, min, days, dev, units, cost, profit } или nil.
+-- Возвращает { price, ref, days, dev, units, cost, profit } или nil.
 function ns.findDeal(lots, stats, stack, opts)
-  if not stats or stats.days < opts.minDays then return nil end
+  if ns.rejectReason(stats, opts) then return nil end
+  local ref = stats.ref
   -- дешёвое считается стаком: ткань по 50 м — это 10 с за стак
-  if stats.mean * stack < opts.minStackValue then return nil end
-  local limit = stats.mean * (1 - opts.minDiscount)
-  local cost, units = 0, 0
+  if ref * stack < opts.minStackValue then return nil end
+  local limit, tooCheap = ref * (1 - opts.minDiscount), ref / MAX_DROP
+  local cost, units, price = 0, 0, nil
   for _, lot in ipairs(lots) do
     if lot.price > limit then break end
-    local take = math.min(lot.count, math.floor((opts.maxCost - cost) / lot.price))
-    if take <= 0 then break end
-    cost, units = cost + take * lot.price, units + take
+    if lot.price >= tooCheap then
+      local take = math.min(lot.count, math.floor((opts.maxCost - cost) / lot.price))
+      if take <= 0 then break end
+      price, cost, units = price or lot.price, cost + take * lot.price, units + take
+    end
   end
   if units == 0 then return nil end
-  local price = lots[1].price
-  return { price = price, mean = stats.mean, sd = stats.sd, min = stats.min, days = stats.days,
-           dev = price / stats.mean - 1, units = units, cost = cost,
-           profit = units * stats.mean * (1 - opts.cut) - cost }
+  return { price = price, ref = ref, days = stats.days, dev = price / ref - 1, units = units, cost = cost,
+           profit = units * ref * (1 - opts.cut) - cost }
 end
