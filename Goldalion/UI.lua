@@ -102,8 +102,8 @@ end
 local function idleStatus()
   local last = ns.db.lastScan
   if not last then return "Открой аукцион и нажми «Сканировать»." end
-  local text = ("Скан %s назад: лотов %d, предметов %d, дешевле среднего %d."):format(
-    ns.ago(time() - last.time), last.lots, last.items, #ns.db.deals)
+  local text = ("Аукцион %s. Скан %s назад: лотов %d, предметов %d, дешевле среднего %d."):format(
+    ns.MARKET_NAMES[ns.market()] or ns.market(), ns.ago(time() - last.time), last.lots, last.items, #ns.db.deals)
   if not ns.scan then text = text .. " Список с прошлого сеанса." end
   if ns.scanStale() then text = "|cffff6060" .. text .. "|r" end
   return text
@@ -118,7 +118,8 @@ local function addHistoryLine(tooltip)
   local key = link and ns.keyOf(link)
   local stats = key and ns.stats(ns.history()[key], ns.today(), ns.opts.windowDays)
   if not stats then return end
-  tooltip:AddDoubleLine(("Goldalion, %d дн."):format(stats.days),
+  local market = ns.market() == "Neutral" and "нейтр., " or ""
+  tooltip:AddDoubleLine(("Goldalion, %s%d дн."):format(market, stats.days),
     ("среднее %s, мин %s"):format(ns.money(stats.mean), ns.money(stats.min)), 1, 0.82, 0, 1, 1, 1)
 end
 

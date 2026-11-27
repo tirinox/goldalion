@@ -128,7 +128,10 @@ function CreateFrame(_, name, _, template)
   end
   return f
 end
-function UnitFactionGroup() return "Horde" end
+local factionGroup, mapID = "Horde", 1454 -- Оргриммар
+function UnitFactionGroup() return factionGroup end
+C_Map = { GetBestMapForUnit = function() return mapID end }
+function GetMoneyString(copper) return tostring(copper) end
 C_Timer = { After = function(_, fn) timers[#timers + 1] = fn end }
 C_Item = {
   RequestLoadItemDataByID = function() end,
@@ -170,7 +173,7 @@ assert(ns.scanning == nil, "без открытого аукциона скан 
 -- Первое открытие аукциона: сканов ещё не было.
 fire("AUCTION_HOUSE_SHOW")
 assert(shown == true, "окно открывается вместе с аукционом")
-assert(said[#said]:find("сканов ещё не было", 1, true))
+assert(said[#said]:find("аукцион Орда: сканов ещё не было", 1, true))
 
 local function scanDay()
   ns.startScan()
@@ -249,11 +252,11 @@ local added
 local tooltip = { AddDoubleLine = function(_, left, right) added = right end }
 tooltipLink = link(502, "Магическая ткань")
 tooltipHook(tooltip)
-assert(added == "среднее 5с 0м, мин 5с 0м")
+assert(added == "среднее 500, мин 500")
 added, tooltipLink = nil, link(999, "Нет истории")
 tooltipHook(tooltip)
 assert(added == nil)
-assert(ns.money(4500) == "45с 0м" and ns.money(14500) == "1з 45с" and ns.money(7) == "7м")
+assert(ns.money(14599) == "14500" and ns.money(99.6) == "100" and ns.money(7) == "7", "медяки скрыты от 1 с")
 
 -- Сортировка: отклонение по первому клику по возрастанию, прибыль — по убыванию.
 ns.sortBy("dev")
@@ -280,6 +283,26 @@ now = (day0 + 30) * 86400 + 12 * 3600
 normalDay()
 scanDay()
 assert(history["1:Давнее"] == nil and #history["502:Магическая ткань"] == 4 * 6, "остались дни 1–5 и 30")
+
+-- Нейтральный аукцион: своя история, свой последний скан и список; данные Орды не трогаются.
+local hordeDeals, hordeScan = db.deals, db.lastScan
+fire("AUCTION_HOUSE_CLOSED")
+mapID = 1446 -- Танарис
+fire("AUCTION_HOUSE_SHOW")
+assert(ns.market() == "Neutral" and db.lastScan == nil and #db.deals == 0 and ns.scan == nil)
+assert(said[#said]:find("аукцион нейтральный: сканов ещё не было", 1, true))
+normalDay()
+scanDay()
+assert(#db.history.Neutral["502:Магическая ткань"] == 4 and db.lastScan ~= hordeScan)
+assert(#history["502:Магическая ткань"] == 4 * 6, "история Орды не тронута")
+fire("AUCTION_HOUSE_CLOSED")
+mapID = 1454
+fire("AUCTION_HOUSE_SHOW")
+assert(ns.market() == "Horde" and db.deals == hordeDeals and db.lastScan == hordeScan, "данные Орды вернулись")
+-- Персонаж другой фракции видит историю своей фракции, а не Орды.
+factionGroup = "Alliance"
+assert(ns.market() == "Alliance" and ns.history() ~= history)
+factionGroup = "Horde"
 
 -- Закрытие аукциона посреди скана прерывает его.
 ns.startScan()

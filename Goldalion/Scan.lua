@@ -26,20 +26,45 @@ local function setStatus(text)
   ns.refresh()
 end
 
+-- Цена монетами Blizzard; медяки отбрасываются, если есть хотя бы серебро.
 function ns.money(copper)
   copper = math.floor(copper + 0.5)
-  local gold, silver = math.floor(copper / 10000), math.floor(copper / 100) % 100
-  if gold > 0 then return ("%dз %dс"):format(gold, silver) end
-  if silver > 0 then return ("%dс %dм"):format(silver, copper % 100) end
-  return ("%dм"):format(copper)
+  if copper >= 100 then copper = copper - copper % 100 end
+  return GetMoneyString(copper)
 end
 
--- История своей фракции: аукционы фракций раздельные.
+-- Рынки раздельные: у каждой фракции свой аукцион, нейтральный общий для обеих.
+-- Нейтральные аукционы стоят только в этих зонах (UiMap ID).
+local NEUTRAL_ZONES = { [1434] = true, [1446] = true, [1452] = true } -- Тернистая долина, Танарис, Зимние Ключи
+ns.MARKET_NAMES = { Neutral = "нейтральный", Horde = "Орда", Alliance = "Альянс" }
+
+local function faction() return UnitFactionGroup("player") or "?" end
+
+-- Рынок последнего открытого аукциона; у персонажа другой фракции — его собственный.
 -- ponytail: набор правил в ключ не входит; добавить, если играешь на нескольких
+function ns.market()
+  local m = db.market
+  return (m == "Neutral" or m == faction()) and m or faction()
+end
+
 function ns.history()
-  local faction = UnitFactionGroup("player") or "?"
-  db.history[faction] = db.history[faction] or {}
-  return db.history[faction]
+  local m = ns.market()
+  db.history[m] = db.history[m] or {}
+  return db.history[m]
+end
+
+-- Последний скан и список сделок принадлежат рынку db.market; при смене рынка
+-- откладываем их и достаём сохранённые для нового.
+local function switchMarket(m)
+  local cur = db.market or faction()
+  if m == cur then return end
+  db.saved = db.saved or {}
+  db.saved[cur] = { lastScan = db.lastScan, deals = db.deals }
+  local s = db.saved[m] or {}
+  db.saved[m] = nil
+  db.market, db.lastScan, db.deals = m, s.lastScan, s.deals or {}
+  ns.scan = nil -- лоты чужого рынка нельзя сравнивать с этой историей
+  ns.refresh(true)
 end
 
 -- Ключ предмета: itemID и название из ссылки, так варианты с разными суффиксами не смешиваются.
@@ -58,6 +83,8 @@ function ns.evaluate()
   local scan = ns.scan
   if not scan then return end -- после /reload лотов в памяти нет: остаётся сохранённый список
   local history, opts, deals = ns.history(), ns.opts, {}
+  -- ponytail: 15% на нейтральном — как в Classic, в Forever не проверено
+  if ns.market() == "Neutral" then opts = setmetatable({ cut = 0.15 }, { __index = ns.opts }) end
   for key, lots in pairs(scan.lots) do
     local info = scan.info[key]
     local deal = ns.findDeal(lots, ns.stats(history[key], scan.day, opts.windowDays), info.stack, opts)
@@ -189,13 +216,13 @@ end
 
 -- При открытии аукциона: сколько прошло с последнего скана, и напоминание, если давно.
 local function remindScan()
-  local last = db.lastScan
+  local last, market = db.lastScan, "аукцион " .. (ns.MARKET_NAMES[ns.market()] or ns.market()) .. ": "
   if not last then
-    say("сканов ещё не было — нажми «Сканировать»")
+    say(market .. "сканов ещё не было — нажми «Сканировать»")
   elseif ns.scanStale() then
-    say(("|cffff6060последний скан %s назад — пора сканировать|r"):format(ns.ago(time() - last.time)))
+    say(market .. ("|cffff6060последний скан %s назад — пора сканировать|r"):format(ns.ago(time() - last.time)))
   else
-    say(("последний скан %s назад"):format(ns.ago(time() - last.time)))
+    say(market .. ("последний скан %s назад"):format(ns.ago(time() - last.time)))
   end
 end
 
@@ -210,7 +237,7 @@ frame:SetScript("OnEvent", function(_, event, name)
         GoldalionDB = { version = DB_VERSION }
       end
       db = GoldalionDB
-      db.history = db.history or {} -- фракция → ключ → точки (см. ns.addPoint)
+      db.history = db.history or {} -- рынок (фракция или Neutral) → ключ → точки (см. ns.addPoint)
       db.deals = db.deals or {}
       db.opts = db.opts or {}
       ns.db = db
@@ -221,6 +248,7 @@ frame:SetScript("OnEvent", function(_, event, name)
     end
   elseif event == "AUCTION_HOUSE_SHOW" then
     ns.auctionOpen = true
+    switchMarket(NEUTRAL_ZONES[C_Map.GetBestMapForUnit("player")] and "Neutral" or faction())
     remindScan()
     if ns.opts.openWithAuction then ns.toggleUI(true) end
     ns.refresh()
