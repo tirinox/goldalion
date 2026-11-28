@@ -113,26 +113,44 @@ function ns.rejectReason(stats, opts)
   if stats.falling then return "цена падает день за днём" end
 end
 
--- lots отсортированы по цене за штуку; stats — из ns.stats; stack — размер полного стака.
--- Выкупаются лоты не дороже обычной цены × (1 − скидка), пока хватает бюджета; стак можно
+-- Лоты по возрастанию цены выкупаются, пока цена не выше limit и хватает бюджета; стак можно
 -- купить частично (на аукционе Forever складываемое — товары, покупается любое количество).
+-- Лоты дешевле skipBelow пропускаются. Возвращает цену первого выкупленного лота, штук, сумму.
+local function buy(lots, limit, skipBelow, budget)
+  local cost, units, price = 0, 0, nil
+  for _, lot in ipairs(lots) do
+    if lot.price > limit then break end
+    if lot.price >= skipBelow then
+      local take = math.min(lot.count, math.floor((budget - cost) / lot.price))
+      if take <= 0 then break end
+      price, cost, units = price or lot.price, cost + take * lot.price, units + take
+    end
+  end
+  return price, units, cost
+end
+
+-- lots отсортированы по цене за штуку; stats — из ns.stats; stack — размер полного стака.
+-- Выкупаются лоты не дороже обычной цены × (1 − скидка), см. buy.
 -- Возвращает { price, ref, days, dev, units, cost, profit } или nil.
 function ns.findDeal(lots, stats, stack, opts)
   if ns.rejectReason(stats, opts) then return nil end
   local ref = stats.ref
   -- дешёвое считается стаком: ткань по 50 м — это 10 с за стак
   if ref * stack < opts.minStackValue then return nil end
-  local limit, tooCheap = ref * (1 - opts.minDiscount), ref / MAX_DROP
-  local cost, units, price = 0, 0, nil
-  for _, lot in ipairs(lots) do
-    if lot.price > limit then break end
-    if lot.price >= tooCheap then
-      local take = math.min(lot.count, math.floor((opts.maxCost - cost) / lot.price))
-      if take <= 0 then break end
-      price, cost, units = price or lot.price, cost + take * lot.price, units + take
-    end
-  end
+  local price, units, cost = buy(lots, ref * (1 - opts.minDiscount), ref / MAX_DROP, opts.maxCost)
   if units == 0 then return nil end
   return { price = price, ref = ref, days = stats.days, dev = price / ref - 1, units = units, cost = cost,
            profit = units * ref * (1 - opts.cut) - cost }
+end
+
+-- Арбитраж: лоты этого аукциона дешевле цены на другом. sell — рыночная цена в последнем скане
+-- рынка продажи, qty — штук там, cut — его комиссия. Порог = sell × (1 − cut) × (1 − скидка).
+-- Возвращает { price, ref = sell, qty, dev, units, cost, profit } или nil.
+function ns.findArbitrage(lots, sell, qty, stack, opts, cut)
+  if qty < opts.minQty or sell * stack < opts.minStackValue then return nil end
+  local net = sell * (1 - cut)
+  local price, units, cost = buy(lots, net * (1 - opts.minDiscount), 0, opts.maxCost)
+  if units == 0 then return nil end
+  return { price = price, ref = sell, qty = qty, dev = price / sell - 1, units = units, cost = cost,
+           profit = units * net - cost }
 end

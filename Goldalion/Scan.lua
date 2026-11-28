@@ -9,6 +9,8 @@ local frame = CreateFrame("Frame")
 local DB_VERSION = 2        -- 1 — старые режимы сделок; при смене база начинается заново
 local BATCH = 500           -- лотов за кадр
 local RETRY_PASSES = 5      -- повторных проходов по лотам без данных предмета
+-- ponytail: 15% на нейтральном — как в Classic, в Forever не проверено
+local NEUTRAL_CUT = 0.15
 
 local db
 local t0, total, lotsByKey, infoByKey, deferred, requested
@@ -47,6 +49,18 @@ function ns.market()
   return (m == "Neutral" or m == faction()) and m or faction()
 end
 
+-- Купить на первом рынке, продать на втором: по умолчанию с нейтрального на свою фракцию.
+function ns.arbMarkets(reverse)
+  if reverse then return faction(), "Neutral" end
+  return "Neutral", faction()
+end
+
+-- Последний скан рынка m: текущего лежит в db.lastScan, остальных — в db.saved.
+local function lastScanOf(m)
+  if m == (db.market or faction()) then return db.lastScan end
+  return db.saved and db.saved[m] and db.saved[m].lastScan
+end
+
 function ns.history()
   local m = ns.market()
   db.history[m] = db.history[m] or {}
@@ -83,8 +97,7 @@ function ns.evaluate()
   local scan = ns.scan
   if not scan then return end -- после /reload лотов в памяти нет: остаётся сохранённый список
   local history, opts, deals = ns.history(), ns.opts, {}
-  -- ponytail: 15% на нейтральном — как в Classic, в Forever не проверено
-  if ns.market() == "Neutral" then opts = setmetatable({ cut = 0.15 }, { __index = ns.opts }) end
+  if ns.market() == "Neutral" then opts = setmetatable({ cut = NEUTRAL_CUT }, { __index = ns.opts }) end
   for key, lots in pairs(scan.lots) do
     local info = scan.info[key]
     local deal = ns.findDeal(lots, ns.stats(history[key], scan.day, opts.windowDays), info.stack, opts)
@@ -95,6 +108,27 @@ function ns.evaluate()
   end
   table.sort(deals, function(a, b) return a.profit > b.profit end)
   db.deals = deals
+
+  -- Арбитраж: купить по лотам этого скана, продать на другом рынке по его последнему скану.
+  local buyAt = ns.market()
+  local sellAt = buyAt == "Neutral" and faction() or "Neutral"
+  local sellScan = lastScanOf(sellAt)
+  if not sellScan then return end
+  local sellDay, sellHistory, arb = math.floor(sellScan.time / 86400), db.history[sellAt] or {}, {}
+  local cut = sellAt == "Neutral" and NEUTRAL_CUT or ns.opts.cut
+  for key, lots in pairs(scan.lots) do
+    local p = sellHistory[key]
+    local n = p and #p or 0
+    if n > 0 and p[n - 3] == sellDay then -- предмет был в последнем скане рынка продажи
+      local info = scan.info[key]
+      local deal = ns.findArbitrage(lots, p[n - 1], p[n], info.stack, ns.opts, cut)
+      if deal then
+        deal.key, deal.link = key, info.link
+        arb[#arb + 1] = deal
+      end
+    end
+  end
+  db.arbitrage[buyAt .. ">" .. sellAt] = { buyTime = db.lastScan.time, sellTime = sellScan.time, deals = arb }
 end
 
 -- Настройки меняются ползунком, поэтому пересчёт откладываем и склеиваем.
@@ -239,6 +273,7 @@ frame:SetScript("OnEvent", function(_, event, name)
       db = GoldalionDB
       db.history = db.history or {} -- рынок (фракция или Neutral) → ключ → точки (см. ns.addPoint)
       db.deals = db.deals or {}
+      db.arbitrage = db.arbitrage or {} -- "купить>продать" → { buyTime, sellTime, deals }
       -- ponytail: список по старым правилам (среднее вместо обычной цены) не показываем; убрать через пару недель
       if db.deals[1] and not db.deals[1].ref then db.deals = {} end
       db.opts = db.opts or {}

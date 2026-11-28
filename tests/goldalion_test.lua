@@ -79,6 +79,13 @@ d = ns.findDeal({ { price = 300, count = 10 } }, stats, 20, tight)
 assert(d.units == 3 and d.cost == 900)
 assert(ns.findDeal({ { price = 3000, count = 1 } }, deal(5, 9000), 1, tight) == nil)
 
+-- Арбитраж: на другом рынке 5 с при комиссии 5%, порог 5 × 0,95 × 0,8 = 3,8 с.
+d = ns.findArbitrage({ { price = 300, count = 10 }, { price = 380, count = 1 }, { price = 381, count = 5 } }, 500, 40, 20, opts, 0.05)
+assert(d.units == 11 and d.cost == 3380 and d.price == 300 and d.ref == 500 and d.qty == 40)
+assert(d.profit == 11 * 475 - 3380)
+assert(ns.findArbitrage({ { price = 300, count = 10 } }, 500, 7, 20, opts, 0.05) == nil, "на продаже меньше 8 шт.")
+assert(ns.findArbitrage({ { price = 350, count = 10 } }, 500, 40, 20, opts, 0.15) == nil, "15%: порог 3,4 с")
+
 assert(ns.ago(59) == "0 мин" and ns.ago(9 * 3600 + 300) == "9 ч 5 мин" and ns.ago(51 * 3600) == "2 дн 3 ч")
 
 ---------------------------------------------------------------- сквозной сценарий
@@ -134,6 +141,8 @@ function HandleModifiedItemClick() return false end
 function ButtonFrameTemplate_HidePortrait() end
 function ButtonFrameTemplate_HideButtonBar() end
 function CreateDataProvider(list) return list end
+function PanelTemplates_SetNumTabs() end
+function PanelTemplates_SetTab() end
 MinimalSliderWithSteppersMixin = dummy()
 ScrollUtil = dummy()
 function CreateScrollBoxListLinearView()
@@ -319,9 +328,24 @@ mapID = 1446 -- Танарис
 fire("AUCTION_HOUSE_SHOW")
 assert(ns.market() == "Neutral" and db.lastScan == nil and #db.deals == 0 and ns.scan == nil)
 assert(said[#said]:find("аукцион нейтральный: сканов ещё не было", 1, true))
+assert(next(db.arbitrage) == nil, "без скана нейтрального арбитража нет")
 normalDay()
+AUCTIONS[#AUCTIONS + 1] = { "Магическая ткань", 10, 1, 3000, 502, true } -- у гоблина 3 с, в Орде 5 с
 scanDay()
 assert(#db.history.Neutral["502:Магическая ткань"] == 4 and db.lastScan ~= hordeScan)
+-- Арбитраж: лоты этого скана против последнего скана Орды.
+local arb = db.arbitrage["Neutral>Horde"]
+assert(arb and #arb.deals == 1 and arb.sellTime == hordeScan.time, "ожидалась одна ткань")
+assert(arb.deals[1].key == "502:Магическая ткань" and arb.deals[1].units == 10 and arb.deals[1].profit == 10 * 475 - 3000)
+ns.selectTab(2)
+assert(provider == arb.deals)
+rowInit(dummy(), arb.deals[1])
+ns.sortBy("days") -- у арбитража в этой колонке штуки на продаже
+ns.db.arbReverse = true
+ns.refresh(true)
+assert(#provider == 0, "Орда → гоблин ещё не считался")
+ns.db.arbReverse = false
+ns.selectTab(1)
 assert(#history["502:Магическая ткань"] == 4 * 6, "история Орды не тронута")
 fire("AUCTION_HOUSE_CLOSED")
 mapID = 1454

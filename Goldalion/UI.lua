@@ -1,4 +1,4 @@
--- Главное окно со списком предметов дешевле обычной цены, окно графика цены (клик по строке),
+-- Главное окно с вкладками «дешевле обычной цены» и «арбитраж», окно графика цены (клик по строке),
 -- окно настроек и строка истории в подсказке любого предмета.
 
 local _, ns = ...
@@ -6,16 +6,34 @@ local _, ns = ...
 local ROW_HEIGHT = 22
 local CELL_GAP = 8
 local FIRST_CELL_X = 28 -- место под иконку
-local COLUMNS = { -- ключ, ширина, выравнивание, заголовок
-  { "name", 220, "LEFT", "Предмет" },
-  { "price", 75, "RIGHT", "Цена" },
-  { "ref", 75, "RIGHT", "Обычная" },
-  { "dev", 50, "RIGHT", "Откл." },
-  { "units", 45, "RIGHT", "Штук" },
-  { "cost", 75, "RIGHT", "Выкуп" },
-  { "profit", 75, "RIGHT", "Прибыль" },
-  { "days", 40, "RIGHT", "Дней" },
+local COLUMNS = { -- ключ, ширина, выравнивание, заголовок, заголовок на вкладке арбитража
+  { "name", 220, "LEFT", "Предмет", "Предмет" },
+  { "price", 75, "RIGHT", "Цена", "Цена" },
+  { "ref", 75, "RIGHT", "Обычная", "Продажа" },
+  { "dev", 50, "RIGHT", "Откл.", "Откл." },
+  { "units", 45, "RIGHT", "Штук", "Штук" },
+  { "cost", 75, "RIGHT", "Выкуп", "Выкуп" },
+  { "profit", 75, "RIGHT", "Прибыль", "Прибыль" },
+  { "days", 50, "RIGHT", "Дней", "Там шт." }, -- у арбитража: штук на рынке продажи (deal.qty)
 }
+local TABS = { "Дешевле обычной", "Арбитраж" }
+local ARB_TAB = 2
+local tab = 1
+
+local function marketName(m)
+  return m == "Neutral" and "Гоблин" or ns.MARKET_NAMES[m] or m
+end
+
+-- Список вкладки арбитража: { buyTime, sellTime, deals } для выбранного направления или nil.
+local function arbitrage()
+  return ns.db.arbitrage[table.concat({ ns.arbMarkets(ns.db.arbReverse) }, ">")]
+end
+
+local function currentDeals()
+  if tab ~= ARB_TAB then return ns.db.deals end
+  local arb = arbitrage()
+  return arb and arb.deals or {}
+end
 local ASCENDING = { name = true, dev = true } -- эти колонки по первому клику сортируются по возрастанию
 local POPUP_WIDTH, CHART_W, CHART_H = 320, 290, 150
 
@@ -78,7 +96,7 @@ local function initRow(row, deal)
   cells.units:SetText(deal.units)
   cells.cost:SetText(ns.money(deal.cost))
   cells.profit:SetText(ns.money(deal.profit))
-  cells.days:SetText(deal.days)
+  cells.days:SetText(deal.days or deal.qty)
 end
 
 -- Сортировка списка: клик по заголовку колонки, повторный клик меняет направление.
@@ -87,7 +105,7 @@ local sortKey, sortDesc = "profit", true
 local function sortValue(deal)
   -- ponytail: названия сравниваются побайтно (в UTF-8 «ё» окажется после «я»)
   if sortKey == "name" then return deal.link:match("%[(.-)%]") or "" end
-  return deal[sortKey]
+  return deal[sortKey] or deal.qty -- у арбитража вместо дней штуки на рынке продажи
 end
 
 local function sortDeals(deals)
@@ -100,6 +118,16 @@ local function sortDeals(deals)
 end
 
 local function idleStatus()
+  if tab == ARB_TAB then
+    local buy, sell = ns.arbMarkets(ns.db.arbReverse)
+    local arb = arbitrage()
+    if not arb then
+      return ("Отсканируй аукцион «%s» (цены продажи), потом «%s» (лоты для покупки)."):format(
+        marketName(sell), marketName(buy))
+    end
+    return ("Купить: %s, скан %s назад. Продать: %s, скан %s назад. Выгодно: %d."):format(marketName(buy),
+      ns.ago(time() - arb.buyTime), marketName(sell), ns.ago(time() - arb.sellTime), #arb.deals)
+  end
   local last = ns.db.lastScan
   if not last then return "Открой аукцион и нажми «Сканировать»." end
   local text = ("Аукцион %s. Скан %s назад: лотов %d, предметов %d, дешевле обычной цены %d."):format(
@@ -412,7 +440,7 @@ function ns.initUI()
   local f = CreateFrame("Frame", "GoldalionFrame", UIParent, "ButtonFrameTemplate")
   ButtonFrameTemplate_HidePortrait(f)
   ButtonFrameTemplate_HideButtonBar(f)
-  f:SetTitle("Goldalion — дешевле обычной цены")
+  f:SetTitle("Goldalion")
   f:SetSize(width, 460)
   f:SetPoint("CENTER")
   f:SetToplevel(true)
@@ -446,9 +474,16 @@ function ns.initUI()
     settings:SetShown(not settings:IsShown())
   end)
 
+  local directionButton = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+  directionButton:SetSize(130, 22)
+  directionButton:SetPoint("RIGHT", settingsButton, "LEFT", -6, 0)
+  directionButton:SetScript("OnClick", function()
+    ns.db.arbReverse = not ns.db.arbReverse
+    ns.refresh(true)
+  end)
+
   local status = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   status:SetPoint("LEFT", scanButton, "RIGHT", 10, 0)
-  status:SetPoint("RIGHT", settingsButton, "LEFT", -10, 0)
   status:SetJustifyH("LEFT")
   status:SetWordWrap(false)
 
@@ -517,14 +552,43 @@ function ns.initUI()
     status:SetText(ns.status or idleStatus())
     scanButton:SetEnabled(ns.auctionOpen == true and ns.scanning == nil)
     if dealsChanged then
-      local deals = ns.db.deals
+      local deals = currentDeals()
       sortDeals(deals)
       scrollBox:SetDataProvider(CreateDataProvider(deals))
       empty:SetShown(#deals == 0)
-      empty:SetText(("Предметов дешевле обычной цены нет. Нужна история минимум за %d дн.: сканируй раз в день.")
-        :format(ns.opts.minDays))
+      if tab == ARB_TAB then
+        local buy, sell = ns.arbMarkets(ns.db.arbReverse)
+        directionButton:SetText(marketName(buy) .. " → " .. marketName(sell))
+        empty:SetText("Лотов, которые выгодно перепродать, нет. Список считается при скане аукциона покупки.")
+      else
+        empty:SetText(("Предметов дешевле обычной цены нет. Нужна история минимум за %d дн.: сканируй раз в день.")
+          :format(ns.opts.minDays))
+      end
     end
   end
+
+  for id, title in ipairs(TABS) do
+    local button = CreateFrame("Button", "GoldalionFrameTab" .. id, f, "PanelTabButtonTemplate", id)
+    button:SetText(title)
+    button:SetScript("OnClick", function() ns.selectTab(id) end)
+    if id == 1 then
+      button:SetPoint("TOPLEFT", f, "BOTTOMLEFT", 11, 2)
+    else
+      button:SetPoint("LEFT", "GoldalionFrameTab" .. (id - 1), "RIGHT", 3, 0)
+    end
+  end
+  PanelTemplates_SetNumTabs(f, #TABS)
+
+  function ns.selectTab(id)
+    tab, ns.db.tab = id, id
+    PanelTemplates_SetTab(f, id)
+    directionButton:SetShown(id == ARB_TAB)
+    status:SetPoint("RIGHT", id == ARB_TAB and directionButton or settingsButton, "LEFT", -10, 0)
+    for _, column in ipairs(COLUMNS) do headerTexts[column[1]]:SetText(column[3 + id]) end
+    showArrow()
+    ns.refresh(true)
+  end
+  ns.selectTab(ns.db.tab or 1)
 
   function ns.toggleUI(show)
     if show == nil then show = not f:IsShown() end
