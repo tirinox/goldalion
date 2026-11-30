@@ -3,6 +3,7 @@
 ## Notes: История цен на аукционе и предметы дешевле среднего. /gold открывает окно, скан запускается при открытом аукционе.
 ## SavedVariables: GoldalionDB
 
+Numbers.lua
 Deals.lua
 Scan.lua
 UI.lua
