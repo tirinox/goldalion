@@ -37,6 +37,14 @@ assert(s.minQty == 1 and s.spread == 1.5 and not s.falling)
 assert(math.abs(s.sd - math.sqrt(20000 / 3)) < 1e-9)
 assert(ns.stats(points, 2, 0) == nil and ns.stats(nil, 8, 14) == nil)
 
+-- Ось графика: 4з–20з85с → 0–25з с шагом 5з; шаг не мельче видимой монеты.
+local axisLo, axisHi, axisStep = ns.axisTicks(40000, 208500)
+assert(axisLo == 0 and axisHi == 250000 and axisStep == 50000)
+axisLo, axisHi, axisStep = ns.axisTicks(1230, 1290)
+assert(axisStep == 100 and axisLo == 1200 and axisHi == 1300, "не мельче серебра")
+axisLo, axisHi, axisStep = ns.axisTicks(50, 51)
+assert(axisStep == 1 and axisLo == 50 and axisHi == 51)
+
 -- Медиана не замечает разового скачка в 50 раз, а среднее улетает.
 local function history(markets, qty)
   local p = {}
@@ -86,6 +94,37 @@ assert(d.profit == 11 * 475 - 3380)
 assert(ns.findArbitrage({ { price = 300, count = 10 } }, 500, 7, 20, opts, 0.05) == nil, "на продаже меньше 8 шт.")
 assert(ns.findArbitrage({ { price = 350, count = 10 } }, 500, 40, 20, opts, 0.15) == nil, "15%: порог 3,4 с")
 
+-- Ярмарка: колода Зверей 5 з обычно, сейчас 4 з; туз 1 з → 80 с, остальные карты по 30 с, восьмёрки сейчас нет.
+local function fairHistory(ref, now)
+  local p = {}
+  for day = 15, 19 do ns.addPoint(p, day, ref, ref, 10) end
+  if now then ns.addPoint(p, 20, now, now, 2) end
+  return p
+end
+local fair = { ["19228"] = fairHistory(50000, 40000), ["19227"] = fairHistory(10000, 8000),
+               ["235275"] = fairHistory(70000) }
+for i = 19230, 19235 do fair[tostring(i)] = fairHistory(3000, 3000) end
+fair["19236"] = fairHistory(3000)
+local rows = ns.fairRows(fair, 20, 20, 14)
+assert(#rows == 18, "Звери и Порталы с картами; Полководцев нет в истории")
+local beasts = rows[1]
+assert(beasts.deck and beasts.id == 19228 and beasts.price == 40000 and beasts.ref == 50000 and math.abs(beasts.dev + 0.2) < 1e-9)
+assert(beasts.missing == 1 and beasts.cost == nil and beasts.profit == nil and beasts.usual == 10000 + 7 * 3000)
+assert(rows[2].id == 19227 and rows[2].price == 8000 and not rows[2].deck and rows[9].price == nil)
+assert(rows[10].id == 235275 and rows[10].price == nil and rows[10].missing == 8, "второй ID колоды Порталов")
+ns.addPoint(fair["19236"], 20, 3000, 3000, 1)
+beasts = ns.fairRows(fair, 20, 20, 14)[1]
+assert(beasts.cost == 8000 + 7 * 3000 and beasts.profit == 40000 - 29000, "собрать на 1 з 10 с дешевле")
+
+-- Перенос старых ключей «itemID:название»: смена языка не обнуляет историю, суффиксные варианты отбрасываются.
+local old = { ["5633:Зелье ярости"] = { 1, 10, 10, 5, 2, 20, 20, 5 }, ["5633:Rage Potion"] = { 3, 30, 30, 5 },
+              ["4041"] = { 4, 40, 40, 5 }, ["4041:Клобук зари"] = { 2, 20, 20, 5 },
+              ["9000:Пояс медведя"] = { 1, 1, 1, 1 }, ["9000:Пояс обезьяны"] = { 1, 1, 1, 1 }, ["7:-17"] = { 1, 1, 1, 1 } }
+assert(ns.migrateKeys(old) == 5)
+assert(table.concat(old["5633"], ",") == "1,10,10,5,2,20,20,5,3,30,30,5" and #old["4041"] == 8 and old["4041"][1] == 2)
+assert(old["9000"] == nil and old["9000:Пояс медведя"] == nil and old["7:-17"] and old["5633:Rage Potion"] == nil)
+assert(ns.migrateKeys(old) == 0)
+
 assert(ns.ago(59) == "0 мин" and ns.ago(9 * 3600 + 300) == "9 ч 5 мин" and ns.ago(51 * 3600) == "2 дн 3 ч")
 
 ---------------------------------------------------------------- сквозной сценарий
@@ -101,7 +140,7 @@ dummyMeta.__index = function(t, k)
 end
 dummyMeta.__call = function() return dummy() end
 
-local handler, timers, loaded = nil, {}, false
+local handlers, timers, loaded = {}, {}, false
 local rowInit, shown, provider, tooltipHook = nil, false, nil, nil
 local said = {}
 
@@ -152,7 +191,7 @@ function CreateScrollBoxListLinearView()
 end
 function CreateFrame(_, name, _, template)
   local f = dummy()
-  f.SetScript = function(_, script, fn) if script == "OnEvent" then handler = fn end end
+  f.SetScript = function(_, script, fn) if script == "OnEvent" then handlers[#handlers + 1] = fn end end
   if name == "GoldalionFrame" then
     f.IsShown = function() return shown end
     f.SetShown = function(_, value) shown = value end
@@ -171,11 +210,22 @@ C_Item = {
   GetItemInfoInstant = function() return 1, "", "", "", 134400, 4, 0 end,
   GetItemInfo = function(id)
     local item = ITEMS[id]
+    if not item then return nil end
     return item[1], "", 1, 1, item[2], "", "", item[3]
   end,
 }
 local function link(id, name) return "|cnIQ2:|Hitem:" .. id .. "::::::::30:1489|h[" .. name .. "]|h|r" end
+-- hooksecurefunc: исходная функция, затем хук.
+function hooksecurefunc(t, name, hook)
+  local orig = t[name]
+  t[name] = function(...) orig(...); hook(...) end
+end
 C_AuctionHouse = {
+  PlaceBid = function() end,
+  StartCommoditiesPurchase = function() end,
+  GetAuctionInfoByID = function(id)
+    return { itemLink = "|Hitem:15210::::::-17:123:60|h[Меч обезьяны]|h", buyoutAmount = id == 1 and 5000 or nil }
+  end,
   ReplicateItems = function() end,
   GetNumReplicateItems = function() return #AUCTIONS end,
   GetReplicateItemInfo = function(i)
@@ -189,7 +239,11 @@ C_AuctionHouse = {
 GoldalionDB = { history = { Horde = { ["1:Старое"] = { [19990] = 5 } } }, opts = { minDiscount = 0.5 } }
 assert(loadfile("Goldalion/Scan.lua"))("Goldalion", ns)
 assert(loadfile("Goldalion/UI.lua"))("Goldalion", ns)
-local function fire(event, ...) handler(nil, event, ...) end
+assert(ns.keyOf("|Hitem:15210::::::-17:123:60|h[Меч обезьяны]|h") == "15210:-17")
+assert(ns.keyOf("|Hitem:502::::::::30:1489|h[Ткань]|h") == "502" and ns.keyOf("|Hitem:502|h[Ткань]|h") == "502")
+local function fire(event, ...)
+  for _, h in ipairs(handlers) do h(nil, event, ...) end
+end
 local function runTimers()
   while #timers > 0 do table.remove(timers, 1)() end
 end
@@ -230,11 +284,11 @@ for i = 0, 4 do
   assert(#db.deals == 0, "без пяти прошлых дней сделок нет")
 end
 local history = db.history.Horde
-local cloth = history["502:Магическая ткань"]
+local cloth = history["502"]
 assert(#cloth == 20 and cloth[2] == 500 and cloth[3] == 500 and cloth[4] == 40, "пачка ткани догружена")
-assert(history["101:Пояс медведя"] and history["102:Кольцо"] and history["501:Шёлк"])
-assert(history["100:Перчатки обезьяны"] == nil, "суффикс ниже 30-го уровня не хранится")
-assert(history["300:Хлам"] == nil, "серое не хранится")
+assert(history["101"] and history["102"] and history["501"])
+assert(history["100"] == nil, "суффикс ниже 30-го уровня не хранится")
+assert(history["300"] == nil, "серое не хранится")
 assert(db.lastScan.items == 4 and db.lastScan.withoutItemData == 0)
 
 -- Напоминание: через час — просто время, через 9 часов — пора сканировать.
@@ -253,7 +307,7 @@ AUCTIONS[#AUCTIONS + 1] = { "Магическая ткань", 10, 1, 3000, 502,
 AUCTIONS[2][4], AUCTIONS[3][4] = 12000, 9000
 AUCTIONS[5][4], AUCTIONS[6][4] = 1000, 1000
 scanDay()
-assert(#db.deals == 1 and db.deals[1].key == "502:Магическая ткань", "пояс один на аукционе — неликвид")
+assert(#db.deals == 1 and db.deals[1].key == "502", "пояс один на аукционе — неликвид")
 controls.minQty.set(1)
 runTimers()
 assert(#db.deals == 2, "ожидались ткань и пояс, получено " .. #db.deals)
@@ -271,8 +325,8 @@ controls.maxCost.set(1)
 runTimers()
 for _, deal in ipairs(db.deals) do
   assert(deal.cost <= 1000)
-  if deal.key == "502:Магическая ткань" then assert(deal.units == 3) end
-  assert(deal.key ~= "101:Пояс медведя")
+  if deal.key == "502" then assert(deal.units == 3) end
+  assert(deal.key ~= "101")
 end
 controls.maxCost.set(6)
 controls.minStackValue.set(3)
@@ -284,7 +338,7 @@ local row = dummy()
 rowInit(row, mage)
 assert(row.deal == mage and row.created == true)
 ns.showChart(mage.key, mage.link)
-ns.showChart("999:Нет истории", link(999, "Нет истории"))
+ns.showChart("999", link(999, "Нет истории"))
 local added
 local tooltip = { AddDoubleLine = function(_, left, right) added = right end }
 tooltipLink = link(502, "Магическая ткань")
@@ -293,6 +347,36 @@ assert(added == "обычная 500, мин 500")
 added, tooltipLink = nil, link(999, "Нет истории")
 tooltipHook(tooltip)
 assert(added == nil)
+-- График вставляется только в основную подсказку и только для предмета с историей.
+local inserted
+function GameTooltip_InsertFrame(_, frame) inserted = frame end
+tooltipHook(tooltip)
+assert(inserted == nil)
+tooltipLink = link(502, "Магическая ткань")
+tooltipHook(GameTooltip)
+assert(inserted)
+-- Выкупы: ставка без выкупа и неудачная покупка не записываются; товар — цена за штуку.
+local lines = {}
+tooltip.AddDoubleLine = function(_, left, right) lines[#lines + 1] = left .. " | " .. right end
+C_AuctionHouse.PlaceBid(2, 300) -- лот без цены выкупа: это ставка
+fire("AUCTION_HOUSE_PURCHASE_COMPLETED", 2)
+C_AuctionHouse.PlaceBid(1, 5000)
+fire("AUCTION_HOUSE_PURCHASE_COMPLETED", 1)
+assert(db.bought["15210:-17"].price == 5000 and db.bought["15210:-17"].count == 1 and not db.bought["15210"])
+C_AuctionHouse.StartCommoditiesPurchase(501, 20)
+fire("COMMODITY_PRICE_UPDATED", 250, 5000)
+fire("COMMODITY_PURCHASE_FAILED")
+assert(not db.bought["501"])
+C_AuctionHouse.StartCommoditiesPurchase(501, 20)
+fire("COMMODITY_PRICE_UPDATED", 250, 5000)
+fire("COMMODITY_PURCHASE_SUCCEEDED")
+assert(db.bought["501"].price == 250 and db.bought["501"].count == 20)
+tooltipLink = link(501, "Шёлк") -- строка выкупа идёт после строки истории
+tooltipHook(tooltip)
+assert(#lines == 2 and lines[2] == "Выкуп 0 мин назад | 200 за шт., 20 шт.", lines[2])
+lines, tooltipLink = {}, "|Hitem:15210::::::-17:123:60|h[Меч обезьяны]|h" -- истории нет, выкуп есть
+tooltipHook(tooltip)
+assert(#lines == 1 and lines[1] == "Выкуп 0 мин назад | 5000 за шт., 1 шт.", lines[1])
 assert(ns.money(14599) == "14500" and ns.money(99.6) == "100" and ns.money(7) == "7", "медяки скрыты от 1 с")
 
 -- Сортировка: отклонение по первому клику по возрастанию, прибыль — по убыванию.
@@ -315,11 +399,11 @@ SlashCmdList.GOLDALION("")
 assert(shown == true)
 
 -- Через 30 дней старые точки вычищаются, предметы без точек удаляются.
-history["1:Давнее"] = { day0 - 40, 1, 1, 1 }
+history["1"] = { day0 - 40, 1, 1, 1 }
 now = (day0 + 30) * 86400 + 12 * 3600
 normalDay()
 scanDay()
-assert(history["1:Давнее"] == nil and #history["502:Магическая ткань"] == 4 * 6, "остались дни 1–5 и 30")
+assert(history["1"] == nil and #history["502"] == 4 * 6, "остались дни 1–5 и 30")
 
 -- Нейтральный аукцион: своя история, свой последний скан и список; данные Орды не трогаются.
 local hordeDeals, hordeScan = db.deals, db.lastScan
@@ -332,11 +416,11 @@ assert(next(db.arbitrage) == nil, "без скана нейтрального а
 normalDay()
 AUCTIONS[#AUCTIONS + 1] = { "Магическая ткань", 10, 1, 3000, 502, true } -- у гоблина 3 с, в Орде 5 с
 scanDay()
-assert(#db.history.Neutral["502:Магическая ткань"] == 4 and db.lastScan ~= hordeScan)
+assert(#db.history.Neutral["502"] == 4 and db.lastScan ~= hordeScan)
 -- Арбитраж: лоты этого скана против последнего скана Орды.
 local arb = db.arbitrage["Neutral>Horde"]
 assert(arb and #arb.deals == 1 and arb.sellTime == hordeScan.time, "ожидалась одна ткань")
-assert(arb.deals[1].key == "502:Магическая ткань" and arb.deals[1].units == 10 and arb.deals[1].profit == 10 * 475 - 3000)
+assert(arb.deals[1].key == "502" and arb.deals[1].units == 10 and arb.deals[1].profit == 10 * 475 - 3000)
 ns.selectTab(2)
 assert(provider == arb.deals)
 rowInit(dummy(), arb.deals[1])
@@ -345,8 +429,24 @@ ns.db.arbReverse = true
 ns.refresh(true)
 assert(#provider == 0, "Орда → гоблин ещё не считался")
 ns.db.arbReverse = false
+-- Ярмарка: колода на нейтральном аукционе — строки, ячейки и график с ценой из карт.
+history = db.history.Neutral
+history["19228"] = { day0 + 30, 40000, 40000, 2 }
+history["19227"] = { day0 + 30, 8000, 8000, 3 }
+ns.selectTab(3)
+assert(#provider == 9 and provider[1].deck and provider[1].missing == 7 and provider[2].units == 3)
+assert(provider[1].link:find("[#19228]", 1, true), "ссылка по id, если предмета нет в кэше")
+local fairRow, click = dummy(), nil
+fairRow.SetScript = function(_, script, fn) if script == "OnClick" then click = fn end end
+rowInit(fairRow, provider[1])
+rowInit(dummy(), provider[2])
+click(fairRow) -- график колоды со строкой «из карт»
+ns.sortBy("cost")
+assert(provider[1].deck, "Ярмарка не сортируется")
+history["19228"], history["19227"] = nil, nil
+history = db.history.Horde
 ns.selectTab(1)
-assert(#history["502:Магическая ткань"] == 4 * 6, "история Орды не тронута")
+assert(#history["502"] == 4 * 6, "история Орды не тронута")
 fire("AUCTION_HOUSE_CLOSED")
 mapID = 1454
 fire("AUCTION_HOUSE_SHOW")

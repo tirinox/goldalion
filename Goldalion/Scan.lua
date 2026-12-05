@@ -81,10 +81,13 @@ local function switchMarket(m)
   ns.refresh(true)
 end
 
--- Ключ предмета: itemID и название из ссылки, так варианты с разными суффиксами не смешиваются.
+-- Ключ предмета: itemID, у вещи со случайным суффиксом ещё ":suffixID" (7-е поле ссылки).
+-- Название в ключ не входит: оно зависит от языка клиента.
 function ns.keyOf(link)
-  local id, name = link:match("item:(%d+)"), link:match("%[(.-)%]")
-  return id and name and id .. ":" .. name
+  local id = link:match("item:(%d+)")
+  local suffix = link:match("item:%d+:[^:|]*:[^:|]*:[^:|]*:[^:|]*:[^:|]*:(%-?%d+)")
+  if not id or not suffix or suffix == "0" then return id end
+  return id .. ":" .. suffix
 end
 
 function ns.scanStale()
@@ -166,7 +169,7 @@ local function addLot(index)
     level = level or 0
     -- случайный суффикс: в ссылке название длиннее базового. Таких вариантов тысячи,
     -- поэтому низкоуровневые не храним.
-    if baseName and baseName ~= key:match(":(.*)") and level < ns.opts.suffixMinLevel then
+    if baseName and baseName ~= link:match("%[(.-)%]") and level < ns.opts.suffixMinLevel then
       info = false
     else
       info = { link = link, itemID = itemID, level = level, stack = stack or 1 }
@@ -274,9 +277,14 @@ frame:SetScript("OnEvent", function(_, event, name)
       db.history = db.history or {} -- рынок (фракция или Neutral) → ключ → точки (см. ns.addPoint)
       db.deals = db.deals or {}
       db.arbitrage = db.arbitrage or {} -- "купить>продать" → { buyTime, sellTime, deals }
+      db.bought = db.bought or {} -- ключ → последний выкуп { price = за штуку, count, time }
       -- ponytail: список по старым правилам (среднее вместо обычной цены) не показываем; убрать через пару недель
       if db.deals[1] and not db.deals[1].ref then db.deals = {} end
       db.opts = db.opts or {}
+      -- ponytail: перенос ключей «itemID:название»; убрать, когда старые точки отживут 30 дней
+      local migrated = 0
+      for _, history in pairs(db.history) do migrated = migrated + ns.migrateKeys(history) end
+      if migrated > 0 then db.deals, db.arbitrage = {}, {} end -- в списках старые ключи
       ns.db = db
       -- В db.opts лежит только то, что игрок поменял; остальное берётся из значений по умолчанию.
       ns.defaults = ns.opts
@@ -302,6 +310,46 @@ frame:SetScript("OnEvent", function(_, event, name)
     local list = {}
     for i = 1, total do list[i] = i - 1 end -- индексы лотов с нуля
     read(list, 1, RETRY_PASSES)
+  end
+end)
+
+---------------------------------------------------------------- выкупы
+
+-- Последний выкуп предмета для подсказки. Ставки не записываются, только выкуп.
+-- Покупку запоминаем при вызове и записываем, когда сервер подтвердит её событием.
+local pendingItems, pendingCommodity = {}, nil -- auctionID → { ключ, цена }; { ключ, итог, штук }
+
+local function remember(key, total, count)
+  if key and total and count > 0 then db.bought[key] = { price = total / count, count = count, time = time() } end
+end
+
+hooksecurefunc(AH, "PlaceBid", function(auctionID, bidAmount)
+  local info = AH.GetAuctionInfoByID(auctionID)
+  if info and info.itemLink and info.buyoutAmount and bidAmount >= info.buyoutAmount then
+    pendingItems[auctionID] = { ns.keyOf(info.itemLink), bidAmount }
+  end
+end)
+hooksecurefunc(AH, "StartCommoditiesPurchase", function(itemID, quantity)
+  pendingCommodity = { tostring(itemID), nil, quantity }
+end)
+
+local purchases = CreateFrame("Frame")
+purchases:RegisterEvent("AUCTION_HOUSE_PURCHASE_COMPLETED")
+purchases:RegisterEvent("COMMODITY_PRICE_UPDATED")
+purchases:RegisterEvent("COMMODITY_PURCHASE_SUCCEEDED")
+purchases:RegisterEvent("COMMODITY_PURCHASE_FAILED")
+purchases:SetScript("OnEvent", function(_, event, a, b)
+  if event == "AUCTION_HOUSE_PURCHASE_COMPLETED" then
+    local p = pendingItems[a]
+    pendingItems[a] = nil
+    -- ponytail: в AuctionInfo нет количества, лот предмета считаем одной штукой (стакаются commodities)
+    if p then remember(p[1], p[2], 1) end
+  elseif event == "COMMODITY_PRICE_UPDATED" then
+    if pendingCommodity then pendingCommodity[2] = b end -- итог за всё количество
+  elseif pendingCommodity then
+    local c = pendingCommodity
+    if event == "COMMODITY_PURCHASE_SUCCEEDED" then remember(c[1], c[2], c[3]) end
+    pendingCommodity = nil
   end
 end)
 

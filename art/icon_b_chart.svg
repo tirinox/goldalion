@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+<defs><linearGradient id="gold" x1="0" y1="0" x2="0" y2="1">
+<stop offset="0" stop-color="#fff2a8"/><stop offset=".45" stop-color="#f2c230"/><stop offset="1" stop-color="#a86a10"/></linearGradient>
+<radialGradient id="bg" cx=".5" cy=".4" r=".75"><stop offset="0" stop-color="#1d4a5a"/><stop offset="1" stop-color="#06141c"/></radialGradient>
+<radialGradient id="coin" cx=".38" cy=".32" r=".75"><stop offset="0" stop-color="#fff6c0"/><stop offset=".5" stop-color="#f0bd2c"/><stop offset="1" stop-color="#9c600c"/></radialGradient></defs>
+<rect x="4" y="4" width="248" height="248" rx="14" fill="url(#bg)"/>
+<circle cx="128" cy="130" r="98" fill="#5a3606"/>
+<circle cx="128" cy="126" r="96" fill="url(#coin)" stroke="#6b4208" stroke-width="4"/>
+<circle cx="128" cy="126" r="78" fill="none" stroke="#a86a10" stroke-width="4" stroke-dasharray="3 7"/>
+<g stroke="#a86a10" stroke-width="2" opacity=".5"><line x1="62" y1="96" x2="194" y2="96"/><line x1="56" y1="126" x2="200" y2="126"/><line x1="62" y1="156" x2="194" y2="156"/></g>
+<polyline points="60,112 88,104 110,120 128,168 148,140 168,112 196,72" fill="none" stroke="#3a1f04" stroke-width="16" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="60,112 88,104 110,120 128,168 148,140 168,112 196,72" fill="none" stroke="#2fd05a" stroke-width="9" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="206,58 210,96 176,78" fill="#2fd05a" stroke="#3a1f04" stroke-width="4" stroke-linejoin="round"/>
+<circle cx="128" cy="168" r="11" fill="#ff5a3a" stroke="#3a1f04" stroke-width="4"/>
+<rect x="4" y="4" width="248" height="248" rx="14" fill="none" stroke="#1a1208" stroke-width="8"/>
+<rect x="10" y="10" width="236" height="236" rx="10" fill="none" stroke="#c9a04a" stroke-width="3" opacity=".8"/></svg>

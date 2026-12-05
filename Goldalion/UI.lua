@@ -1,4 +1,4 @@
--- Главное окно с вкладками «дешевле обычной цены» и «арбитраж», окно графика цены (клик по строке),
+-- Главное окно с вкладками «дешевле обычной цены», «арбитраж» и «Ярмарка», окно графика цены (клик по строке),
 -- окно настроек и строка истории в подсказке любого предмета.
 
 local _, ns = ...
@@ -6,18 +6,18 @@ local _, ns = ...
 local ROW_HEIGHT = 22
 local CELL_GAP = 8
 local FIRST_CELL_X = 28 -- место под иконку
-local COLUMNS = { -- ключ, ширина, выравнивание, заголовок, заголовок на вкладке арбитража
-  { "name", 220, "LEFT", "Предмет", "Предмет" },
-  { "price", 75, "RIGHT", "Цена", "Цена" },
-  { "ref", 75, "RIGHT", "Обычная", "Продажа" },
-  { "dev", 50, "RIGHT", "Откл.", "Откл." },
-  { "units", 45, "RIGHT", "Штук", "Штук" },
-  { "cost", 75, "RIGHT", "Выкуп", "Выкуп" },
-  { "profit", 75, "RIGHT", "Прибыль", "Прибыль" },
-  { "days", 50, "RIGHT", "Дней", "Там шт." }, -- у арбитража: штук на рынке продажи (deal.qty)
+local COLUMNS = { -- ключ, ширина, выравнивание, заголовки на вкладках: дешевле обычной, арбитраж, Ярмарка
+  { "name", 220, "LEFT", "Предмет", "Предмет", "Колода и карты" },
+  { "price", 75, "RIGHT", "Цена", "Цена", "Сейчас" },
+  { "ref", 75, "RIGHT", "Обычная", "Продажа", "Обычная" },
+  { "dev", 50, "RIGHT", "Откл.", "Откл.", "Откл." },
+  { "units", 45, "RIGHT", "Штук", "Штук", "Штук" },
+  { "cost", 75, "RIGHT", "Выкуп", "Выкуп", "Из карт" },
+  { "profit", 75, "RIGHT", "Прибыль", "Прибыль", "Экономия" },
+  { "days", 50, "RIGHT", "Дней", "Там шт.", "Дней" }, -- у арбитража: штук на рынке продажи (deal.qty)
 }
-local TABS = { "Дешевле обычной", "Арбитраж" }
-local ARB_TAB = 2
+local TABS = { "Дешевле обычной", "Арбитраж", "Ярмарка" }
+local ARB_TAB, FAIR_TAB = 2, 3
 local tab = 1
 
 local function marketName(m)
@@ -29,16 +29,38 @@ local function arbitrage()
   return ns.db.arbitrage[table.concat({ ns.arbMarkets(ns.db.arbReverse) }, ">")]
 end
 
+-- Строки «Ярмарки» по истории текущего рынка; «сейчас» — день последнего скана.
+local function fairRows()
+  local last = ns.db.lastScan
+  local rows = ns.fairRows(ns.history(), last and math.floor(last.time / 86400), ns.today(), ns.opts.windowDays)
+  for _, r in ipairs(rows) do
+    r.link = select(2, C_Item.GetItemInfo(r.id)) or ("|cffffffff|Hitem:%d|h[#%d]|h|r"):format(r.id, r.id)
+  end
+  return rows
+end
+
 local function currentDeals()
+  if tab == FAIR_TAB then return fairRows() end
   if tab ~= ARB_TAB then return ns.db.deals end
   local arb = arbitrage()
   return arb and arb.deals or {}
 end
 local ASCENDING = { name = true, dev = true } -- эти колонки по первому клику сортируются по возрастанию
 local POPUP_WIDTH, CHART_W, CHART_H = 320, 290, 150
+local AXIS_W = 52 -- поле слева под подписи цен; сам график уже на столько
 
 local function percent(fraction)
   return ("%+.0f%%"):format(fraction * 100)
+end
+
+-- Пустая ячейка вместо цены, которой нет (на вкладке «Ярмарка»).
+local function money(copper) return copper and ns.money(copper) or "" end
+
+-- Строка над графиком колоды: во что обойдутся карты.
+local function fairNote(deal)
+  if not deal.deck then return end
+  local now = deal.cost and money(deal.cost) or ("нет %d из 8 карт"):format(deal.missing)
+  return ("Из карт: сейчас %s, по обычным ценам %s"):format(now, deal.usual and money(deal.usual) or "—")
 end
 
 local function createCells(parent, font)
@@ -81,7 +103,7 @@ local function initRow(row, deal)
     row:SetScript("OnClick", function(self)
       -- shift-клик вставляет ссылку в чат, обычный клик открывает график и ищет предмет на аукционе
       if not HandleModifiedItemClick(self.deal.link) then
-        ns.showChart(self.deal.key, self.deal.link)
+        ns.showChart(self.deal.key, self.deal.link, fairNote(self.deal))
         searchAuction(self.deal.link:match("%[(.-)%]"))
       end
     end)
@@ -89,13 +111,18 @@ local function initRow(row, deal)
   row.deal = deal
   row.icon:SetTexture((select(5, C_Item.GetItemInfoInstant(deal.link))))
   local cells = row.cells
-  cells.name:SetText(deal.link)
-  cells.price:SetText(ns.money(deal.price))
-  cells.ref:SetText(ns.money(deal.ref))
-  cells.dev:SetText(percent(deal.dev))
+  cells.name:SetText((tab == FAIR_TAB and not deal.deck and "    " or "") .. deal.link) -- карты под колодой
+  cells.price:SetText(money(deal.price))
+  cells.ref:SetText(money(deal.ref))
+  cells.dev:SetText(deal.dev and percent(deal.dev) or "")
   cells.units:SetText(deal.units)
-  cells.cost:SetText(ns.money(deal.cost))
-  cells.profit:SetText(ns.money(deal.profit))
+  if deal.missing and deal.missing > 0 then
+    cells.cost:SetText(("|cffff6060нет %d|r"):format(deal.missing))
+  else
+    cells.cost:SetText(money(deal.cost))
+  end
+  local profit = deal.profit
+  cells.profit:SetText(profit and profit < 0 and "|cffff6060-|r" .. ns.money(-profit) or money(profit))
   cells.days:SetText(deal.days or deal.qty)
 end
 
@@ -118,6 +145,11 @@ local function sortDeals(deals)
 end
 
 local function idleStatus()
+  if tab == FAIR_TAB then
+    local last = ns.db.lastScan
+    return ("Аукцион %s, скан %s. «Сейчас» — рыночная цена в нём, «Экономия» — готовая колода минус карты."):format(
+      ns.MARKET_NAMES[ns.market()] or ns.market(), last and ns.ago(time() - last.time) .. " назад" or "не делался")
+  end
   if tab == ARB_TAB then
     local buy, sell = ns.arbMarkets(ns.db.arbReverse)
     local arb = arbitrage()
@@ -135,24 +167,6 @@ local function idleStatus()
   if not ns.scan then text = text .. " Список с прошлого сеанса." end
   if ns.scanStale() then text = "|cffff6060" .. text .. "|r" end
   return text
-end
-
----------------------------------------------------------------- подсказка предмета
-
--- Строка истории в подсказке любого предмета: в сумках, на аукционе, в чате.
-local function addHistoryLine(tooltip)
-  if not (ns.db and TooltipUtil) then return end
-  local _, link = TooltipUtil.GetDisplayedItem(tooltip)
-  local key = link and ns.keyOf(link)
-  local stats = key and ns.stats(ns.history()[key], ns.today(), ns.opts.windowDays)
-  if not stats then return end
-  local market = ns.market() == "Neutral" and "нейтр., " or ""
-  tooltip:AddDoubleLine(("Goldalion, %s%d дн."):format(market, stats.days),
-    ("обычная %s, мин %s"):format(ns.money(stats.ref), ns.money(stats.min)), 1, 0.82, 0, 1, 1, 1)
-end
-
-if TooltipDataProcessor then
-  TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, addHistoryLine)
 end
 
 ---------------------------------------------------------------- настройки
@@ -300,17 +314,9 @@ end
 
 ---------------------------------------------------------------- график
 
-local function createChart(f)
-  local p, page = popup(f, "GoldalionChartFrame", 330)
-  local info = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  info:SetPoint("TOPLEFT")
-  info:SetWidth(CHART_W)
-  info:SetJustifyH("LEFT")
-  info:SetSpacing(2)
-
-  local area = CreateFrame("Frame", nil, page)
-  area:SetSize(CHART_W, CHART_H)
-  area:SetPoint("BOTTOMLEFT", 0, 16)
+-- Рисует историю цен в области area размером plotW × plotH: деления цен слева от неё, даты под ней.
+-- Возвращает draw(points, stats, today); линии и точки переиспользуются между вызовами.
+local function newPlot(area, plotW, plotH)
   local bg = area:CreateTexture(nil, "BACKGROUND")
   bg:SetAllPoints()
   bg:SetColorTexture(0, 0, 0, 0.35)
@@ -325,11 +331,23 @@ local function createChart(f)
     fs:SetPoint(point, area, point, x, y)
     return fs
   end
-  local hiText, loText = label("TOPLEFT", 2, -2), label("BOTTOMLEFT", 2, 2)
   local firstDate, lastDate = label("BOTTOMLEFT", 0, -14), label("BOTTOMRIGHT", 0, -14)
 
-  -- Линии и точки переиспользуются между предметами; лишние прячутся.
   local pools = { market = {}, min = {} }
+  local ticks = {} -- { line, подпись } на каждое деление оси цен
+  local function tick(i)
+    if not ticks[i] then
+      local line = area:CreateLine(nil, "BORDER")
+      line:SetThickness(1)
+      line:SetColorTexture(1, 1, 1, 0.12)
+      local fs = area:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+      fs:SetJustifyH("RIGHT")
+      ticks[i] = { line, fs }
+    end
+    ticks[i][1]:Show()
+    ticks[i][2]:Show()
+    return ticks[i][1], ticks[i][2]
+  end
   local COLORS = { market = { 1, 0.82, 0 }, min = { 0.6, 0.6, 0.6 } }
   local function element(kind, i, isDot)
     local pool = pools[kind]
@@ -353,39 +371,11 @@ local function createChart(f)
     return date("%d.%m", day * 86400 + 43200)
   end
 
-  function ns.showChart(key, link)
-    local points, today = ns.history()[key] or {}, ns.today()
-    local stats = ns.stats(points, today, ns.opts.windowDays)
-    p:SetTitle(link:match("%[(.-)%]") or "")
-
-    local lines, last = {}, #points - 3
-    if last >= 1 and points[last] == today then
-      local now = points[last + 2]
-      lines[#lines + 1] = ("Сегодня: мин %s, рыночная %s, штук %d"):format(
-        ns.money(points[last + 1]), ns.money(now), points[last + 3])
-      if stats then
-        local dev = ("Отклонение рыночной: %s"):format(percent(now / stats.ref - 1))
-        if stats.sd > 0 then dev = dev .. (" (%+.1fσ)"):format((now - stats.ref) / stats.sd) end
-        lines[#lines + 1] = dev
-      end
-    else
-      lines[#lines + 1] = "Сегодня скана с этим предметом не было."
-    end
-    if stats then
-      lines[#lines + 1] = ("За %d дн. (с ценой %d): обычная %s, медиана %s, мин %s, σ %s (%.0f%%)"):format(
-        ns.opts.windowDays, stats.days, ns.money(stats.ref), ns.money(stats.median), ns.money(stats.min),
-        ns.money(stats.sd), stats.sd / stats.mean * 100)
-      local reason = ns.rejectReason(stats, ns.opts)
-      if reason then lines[#lines + 1] = "|cffff6060Не для перепродажи: " .. reason .. "|r" end
-    else
-      lines[#lines + 1] = "Прошлых дней в истории нет."
-    end
-    lines[#lines + 1] = "|cffffd100— рыночная|r  |cff999999— минимум|r  |cffffffff— обычная ± σ|r"
-    info:SetText(table.concat(lines, "\n"))
-
+  return function(points, stats, today)
     for _, pool in pairs(pools) do
       for _, region in pairs(pool) do region:Hide() end
     end
+    for _, t in pairs(ticks) do t[1]:Hide(); t[2]:Hide() end
     band:Hide()
     refLine:Hide()
     local lo, hi = math.huge, 0
@@ -396,11 +386,19 @@ local function createChart(f)
     if #points == 0 then lo, hi = 0, 1 end
     lo = math.max(0, lo)
     if hi <= lo then hi = lo + 1 end
+    local step
+    lo, hi, step = ns.axisTicks(lo, hi)
     local first = today - ns.KEEP_DAYS + 1
-    local function x(day) return (day - first) / (ns.KEEP_DAYS - 1) * CHART_W end
-    local function y(price) return (math.min(math.max(price, lo), hi) - lo) / (hi - lo) * CHART_H end
-    hiText:SetText(ns.money(hi))
-    loText:SetText(ns.money(lo))
+    local function x(day) return (day - first) / (ns.KEEP_DAYS - 1) * plotW end
+    local function y(price) return (math.min(math.max(price, lo), hi) - lo) / (hi - lo) * plotH end
+    for i = 0, math.floor((hi - lo) / step + 0.5) do
+      local price = lo + i * step
+      local line, fs = tick(i)
+      line:SetStartPoint("BOTTOMLEFT", area, 0, y(price))
+      line:SetEndPoint("BOTTOMLEFT", area, plotW, y(price))
+      fs:SetPoint("RIGHT", area, "BOTTOMLEFT", -4, y(price))
+      fs:SetText(ns.money(price))
+    end
     firstDate:SetText(dayLabel(first))
     lastDate:SetText(dayLabel(today))
 
@@ -409,7 +407,7 @@ local function createChart(f)
       band:SetPoint("TOPRIGHT", area, "BOTTOMRIGHT", 0, math.max(y(stats.ref + stats.sd), y(stats.ref - stats.sd) + 1))
       band:Show()
       refLine:SetStartPoint("BOTTOMLEFT", area, 0, y(stats.ref))
-      refLine:SetEndPoint("BOTTOMLEFT", area, CHART_W, y(stats.ref))
+      refLine:SetEndPoint("BOTTOMLEFT", area, plotW, y(stats.ref))
       refLine:Show()
     end
     for kind, offset in pairs({ min = 1, market = 2 }) do
@@ -425,10 +423,108 @@ local function createChart(f)
         end
       end
     end
+  end
+end
+
+local function createChart(f)
+  local p, page = popup(f, "GoldalionChartFrame", 350)
+  local info = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  info:SetPoint("TOPLEFT")
+  info:SetWidth(CHART_W)
+  info:SetJustifyH("LEFT")
+  info:SetSpacing(2)
+
+  local plotW = CHART_W - AXIS_W
+  local area = CreateFrame("Frame", nil, page)
+  area:SetSize(plotW, CHART_H)
+  area:SetPoint("BOTTOMLEFT", AXIS_W, 16)
+  local draw = newPlot(area, plotW, CHART_H)
+
+  -- note — дополнительная строка над легендой (у колод Ярмарки — цена из карт).
+  function ns.showChart(key, link, note)
+    local points, today = ns.history()[key] or {}, ns.today()
+    local stats = ns.stats(points, today, ns.opts.windowDays)
+    p:SetTitle(link:match("%[(.-)%]") or "")
+
+    local lines, last = {}, #points - 3
+    if last >= 1 and points[last] == today then
+      local now = points[last + 2]
+      lines[#lines + 1] = ("Сегодня: мин %s, рыночная %s, штук %d"):format(
+        ns.money(points[last + 1]), ns.money(now), points[last + 3])
+      if stats then
+        local dev = ("Отклонение рыночной: %s"):format(percent(now / stats.ref - 1))
+        if stats.sd > 0 then dev = dev .. (" (%+.1f сигмы)"):format((now - stats.ref) / stats.sd) end
+        lines[#lines + 1] = dev
+      end
+    else
+      lines[#lines + 1] = "Сегодня скана с этим предметом не было."
+    end
+    if stats then
+      lines[#lines + 1] = ("За %d дн. (с ценой %d): обычная %s, медиана %s, мин %s, сигма %s (%.0f%%)"):format(
+        ns.opts.windowDays, stats.days, ns.money(stats.ref), ns.money(stats.median), ns.money(stats.min),
+        ns.money(stats.sd), stats.sd / stats.mean * 100)
+      local reason = ns.rejectReason(stats, ns.opts)
+      if reason then lines[#lines + 1] = "|cffff6060Не для перепродажи: " .. reason .. "|r" end
+    else
+      lines[#lines + 1] = "Прошлых дней в истории нет."
+    end
+    lines[#lines + 1] = note
+    lines[#lines + 1] = "|cffffd100— рыночная|r  |cff999999— минимум|r  |cffffffff— обычная ± сигма|r"
+    info:SetText(table.concat(lines, "\n"))
+
+    draw(points, stats, today)
     p.otherPopup:Hide()
     p:Show()
   end
   return p
+end
+
+---------------------------------------------------------------- подсказка предмета
+
+-- Маленький график в подсказке: по одному на основную подсказку и на подсказку ссылки из чата.
+-- Сравнительные подсказки (надетый предмет) без графика.
+local TIP_PLOT_W, TIP_PLOT_H = 190, 70
+local tipCharts = {}
+local function addChart(tooltip, points, stats)
+  if not (GameTooltip_InsertFrame and (tooltip == GameTooltip or tooltip == ItemRefTooltip)) then return end
+  local chart = tipCharts[tooltip]
+  if not chart then
+    local box = CreateFrame("Frame", nil, tooltip)
+    box:SetSize(AXIS_W + TIP_PLOT_W, TIP_PLOT_H + 24) -- снизу даты, сверху половина верхней подписи
+    local area = CreateFrame("Frame", nil, box)
+    area:SetSize(TIP_PLOT_W, TIP_PLOT_H)
+    area:SetPoint("BOTTOMLEFT", AXIS_W, 16)
+    chart = { box = box, draw = newPlot(area, TIP_PLOT_W, TIP_PLOT_H) }
+    tipCharts[tooltip] = chart
+  end
+  chart.draw(points, stats, ns.today())
+  -- Резервирует пустые строки под фрейм; при очистке подсказки Blizzard сам его прячет.
+  GameTooltip_InsertFrame(tooltip, chart.box)
+end
+
+-- Строки истории и последнего выкупа и график в подсказке любого предмета: в сумках, на аукционе, в чате.
+local function addHistoryLine(tooltip)
+  if not (ns.db and TooltipUtil) then return end
+  local _, link = TooltipUtil.GetDisplayedItem(tooltip)
+  local key = link and ns.keyOf(link)
+  if not key then return end
+  local points = ns.history()[key]
+  local stats = points and ns.stats(points, ns.today(), ns.opts.windowDays)
+  if stats then
+    local market = ns.market() == "Neutral" and "нейтр., " or ""
+    tooltip:AddDoubleLine(("Goldalion, %s%d дн."):format(market, stats.days),
+      ("обычная %s, мин %s"):format(ns.money(stats.ref), ns.money(stats.min)), 1, 0.82, 0, 1, 1, 1)
+  end
+  local bought = ns.db.bought[key]
+  if bought then
+    tooltip:AddDoubleLine(("Выкуп %s назад"):format(ns.ago(time() - bought.time)),
+      ("%s за шт., %d шт."):format(ns.money(bought.price), bought.count), 1, 0.82, 0, 1, 1, 1)
+  end
+  if stats then addChart(tooltip, points, stats) end
+end
+
+if TooltipDataProcessor then
+  TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, addHistoryLine)
 end
 
 ---------------------------------------------------------------- окно
@@ -507,6 +603,7 @@ function ns.initUI()
   local headerTexts = {}
 
   local function showArrow()
+    arrow:SetShown(tab ~= FAIR_TAB) -- «Ярмарка» не сортируется: карты стоят под своей колодой
     local text = headerTexts[sortKey]
     arrow:ClearAllPoints()
     if text:GetJustifyH() == "RIGHT" then
@@ -518,6 +615,7 @@ function ns.initUI()
   end
 
   function ns.sortBy(key)
+    if tab == FAIR_TAB then return end
     if key == sortKey then
       sortDesc = not sortDesc
     else
@@ -553,13 +651,15 @@ function ns.initUI()
     scanButton:SetEnabled(ns.auctionOpen == true and ns.scanning == nil)
     if dealsChanged then
       local deals = currentDeals()
-      sortDeals(deals)
+      if tab ~= FAIR_TAB then sortDeals(deals) end
       scrollBox:SetDataProvider(CreateDataProvider(deals))
       empty:SetShown(#deals == 0)
       if tab == ARB_TAB then
         local buy, sell = ns.arbMarkets(ns.db.arbReverse)
         directionButton:SetText(marketName(buy) .. " → " .. marketName(sell))
         empty:SetText("Лотов, которые выгодно перепродать, нет. Список считается при скане аукциона покупки.")
+      elseif tab == FAIR_TAB then
+        empty:SetText("Карт и колод Ярмарки Новолуния в истории этого аукциона нет: отсканируй его.")
       else
         empty:SetText(("Предметов дешевле обычной цены нет. Нужна история минимум за %d дн.: сканируй раз в день.")
           :format(ns.opts.minDays))

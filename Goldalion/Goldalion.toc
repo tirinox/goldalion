@@ -1,5 +1,6 @@
 ## Interface: 16001
 ## Title: Goldalion
+## IconTexture: Interface\AddOns\Goldalion\Icon
 ## Notes: История цен на аукционе и предметы дешевле среднего. /gold открывает окно, скан запускается при открытом аукционе.
 ## SavedVariables: GoldalionDB
 

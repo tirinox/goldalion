@@ -61,6 +61,41 @@ function ns.addPoint(points, day, min, market, qty)
   end
 end
 
+-- Ключи старого формата «itemID:название» зависели от языка клиента: после смены языка история
+-- предмета начиналась заново. Точки переносятся под ключ itemID, если на каждом языке у предмета одно
+-- название (суффиксов нет); старые суффиксные варианты к suffixID не привязать — они отбрасываются.
+-- Возвращает, сколько старых ключей было.
+function ns.migrateKeys(history)
+  local groups, count = {}, 0
+  for key in pairs(history) do
+    local id, name = key:match("^(%d+):(.+)$")
+    if id and not name:match("^%-?%d+$") then
+      local lang = name:find("[\128-\255]") and "ru" or "en"
+      local g = groups[id] or { keys = {}, per = {} }
+      groups[id] = g
+      g.keys[#g.keys + 1], g.per[lang] = key, (g.per[lang] or 0) + 1
+      count = count + 1
+    end
+  end
+  for id, g in pairs(groups) do
+    local rows, plain = {}, true
+    for _, n in pairs(g.per) do plain = plain and n == 1 end
+    if plain then g.keys[#g.keys + 1] = id end
+    for _, key in ipairs(g.keys) do
+      local p = history[key] or {}
+      for i = 1, #p, 4 do rows[#rows + 1] = { p[i], p[i + 1], p[i + 2], p[i + 3] } end
+      history[key] = nil
+    end
+    if plain then
+      table.sort(rows, function(a, b) return a[1] < b[1] end)
+      local points = {}
+      for _, r in ipairs(rows) do ns.addPoint(points, r[1], r[2], r[3], r[4]) end
+      history[id] = points
+    end
+  end
+  return count
+end
+
 -- Точки старше firstDay отбрасываются; возвращает тот же или новый массив.
 function ns.prunePoints(points, firstDay)
   local i = 1
@@ -69,6 +104,17 @@ function ns.prunePoints(points, firstDay)
   local kept = {}
   for j = i, #points do kept[#kept + 1] = points[j] end
   return kept
+end
+
+-- Круглый шаг оси (1, 2 или 5 × 10^k медяков) и границы, кратные ему: около четырёх делений.
+-- Шаг не мельче серебра, когда цены от серебра: медяки в них всё равно не показываются.
+function ns.axisTicks(lo, hi)
+  local raw = math.max(hi - lo, 1) / 4
+  local mag = 10 ^ math.floor(math.log(raw) / math.log(10))
+  local norm = raw / mag
+  local step = (norm <= 1 and 1 or norm <= 2 and 2 or norm <= 5 and 5 or 10) * mag
+  step = math.max(step, hi >= 100 and 100 or 1)
+  return math.floor(lo / step) * step, math.ceil(hi / step) * step, step
 end
 
 -- Цена падает день за днём: из последних четырёх дней снижалась хотя бы дважды и всего больше чем на 20%.
@@ -153,4 +199,62 @@ function ns.findArbitrage(lots, sell, qty, stack, opts, cut)
   if units == 0 then return nil end
   return { price = price, ref = sell, qty = qty, dev = price / sell - 1, units = units, cost = cost,
            profit = units * net - cost }
+end
+
+-- Колоды Ярмарки Новолуния: ID колоды (у классических мастей их два, берётся тот, что есть в истории)
+-- и восемь карт от туза до восьмёрки. ID из ItemSparse клиента Forever 1.60.1.
+ns.FAIR_DECKS = {
+  { decks = { 19228, 235278 }, cards = { 19227, 19230, 19231, 19232, 19233, 19234, 19235, 19236 } }, -- Звери
+  { decks = { 19257, 235277 }, cards = { 19258, 19259, 19260, 19261, 19262, 19263, 19264, 19265 } }, -- Полководцы
+  { decks = { 19267, 235276 }, cards = { 19268, 19269, 19270, 19271, 19272, 19273, 19274, 19275 } }, -- Элементали
+  { decks = { 19277, 235275 }, cards = { 19276, 19278, 19279, 19280, 19281, 19282, 19283, 19284 } }, -- Порталы
+  { decks = { 221272 }, cards = { 221271, 221273, 221274, 221275, 221276, 221277, 221278, 221279 } }, -- Дикие земли
+  { decks = { 221280 }, cards = { 221281, 221282, 221283, 221284, 221285, 221286, 221287, 221288 } }, -- Чума
+  { decks = { 221289 }, cards = { 221290, 221291, 221292, 221293, 221294, 221295, 221296, 221297 } }, -- Дюны
+  { decks = { 221299 }, cards = { 221298, 221300, 221301, 221302, 221303, 221304, 221305, 221306 } }, -- Кошмары
+}
+
+-- Строки вкладки «Ярмарка»: колода, за ней её восемь карт; масти, которых нет в истории, пропускаются.
+-- day — день последнего скана: «сейчас» — рыночная цена и штуки из него (nil, если предмета там не было).
+-- Строка: { id, key, price, units, ref, days, dev, deck }. У колоды ещё missing — карт нет на аукционе,
+-- cost — карты сейчас (если есть все), usual — карты по обычным ценам (если она есть у всех),
+-- profit — готовая сейчас минус карты сейчас: больше нуля — собрать дешевле.
+function ns.fairRows(history, day, today, window)
+  local function row(id)
+    local p = history[tostring(id)]
+    local r = { id = id, key = p and tostring(id) }
+    if not p then return r end
+    local n = #p
+    if p[n - 3] == day then r.price, r.units = p[n - 1], p[n] end
+    local s = ns.stats(p, today, window)
+    if s then r.ref, r.days = s.ref, s.days end
+    if r.price and r.ref then r.dev = r.price / r.ref - 1 end
+    return r
+  end
+
+  local rows = {}
+  for _, suit in ipairs(ns.FAIR_DECKS) do
+    local deckID = suit.decks[1]
+    for _, id in ipairs(suit.decks) do
+      if history[tostring(id)] then deckID = id break end
+    end
+    local deck, cards = row(deckID), {}
+    local seen, cost, usual, missing = deck.key ~= nil, 0, 0, 0
+    for i, id in ipairs(suit.cards) do
+      local c = row(id)
+      cards[i], seen = c, seen or c.key ~= nil
+      if c.price then cost = cost + c.price else missing = missing + 1 end
+      usual = usual and c.ref and usual + c.ref
+    end
+    if seen then
+      deck.deck, deck.missing, deck.usual = true, missing, usual
+      if missing == 0 then
+        deck.cost = cost
+        deck.profit = deck.price and deck.price - cost
+      end
+      rows[#rows + 1] = deck
+      for _, c in ipairs(cards) do rows[#rows + 1] = c end
+    end
+  end
+  return rows
 end
