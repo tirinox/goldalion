@@ -215,7 +215,8 @@ ns.FAIR_DECKS = {
 }
 
 -- Строки вкладки «Ярмарка»: колода, за ней её восемь карт; масти, которых нет в истории, пропускаются.
--- day — день последнего скана: «сейчас» — рыночная цена и штуки из него (nil, если предмета там не было).
+-- day — день последнего скана: «сейчас» — рыночная цена и штуки из него или более поздней точки
+-- (поиск на аукционе); nil, если предмета там не было.
 -- Строка: { id, key, price, units, ref, days, dev, deck }. У колоды ещё missing — карт нет на аукционе,
 -- cost — карты сейчас (если есть все), usual — карты по обычным ценам (если она есть у всех),
 -- profit — готовая сейчас минус карты сейчас: больше нуля — собрать дешевле.
@@ -225,7 +226,7 @@ function ns.fairRows(history, day, today, window)
     local r = { id = id, key = p and tostring(id) }
     if not p then return r end
     local n = #p
-    if p[n - 3] == day then r.price, r.units = p[n - 1], p[n] end
+    if p[n - 3] >= day then r.price, r.units = p[n - 1], p[n] end -- поиск после скана свежее
     local s = ns.stats(p, today, window)
     if s then r.ref, r.days = s.ref, s.days end
     if r.price and r.ref then r.dev = r.price / r.ref - 1 end

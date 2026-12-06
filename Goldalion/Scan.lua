@@ -122,7 +122,7 @@ function ns.evaluate()
   for key, lots in pairs(scan.lots) do
     local p = sellHistory[key]
     local n = p and #p or 0
-    if n > 0 and p[n - 3] == sellDay then -- предмет был в последнем скане рынка продажи
+    if n > 0 and p[n - 3] >= sellDay then -- предмет был в последнем скане рынка продажи или искался позже
       local info = scan.info[key]
       local deal = ns.findArbitrage(lots, p[n - 1], p[n], info.stack, ns.opts, cut)
       if deal then
@@ -186,17 +186,22 @@ end
 
 local function byPrice(a, b) return a.price < b.price end
 
+-- Точка за день по лотам предмета { price за штуку, count }; лоты сортируются по цене.
+local function record(history, day, key, lots)
+  table.sort(lots, byPrice)
+  local qty = 0
+  for _, lot in ipairs(lots) do qty = qty + lot.count end
+  history[key] = history[key] or {}
+  ns.addPoint(history[key], day, lots[1].price, ns.marketPrice(lots, qty), qty)
+end
+
 local function finishScan()
   local day, history = ns.today(), ns.history()
   local items, scanInfo = 0, {}
   for key, lots in pairs(lotsByKey) do
     items = items + 1
     scanInfo[key] = infoByKey[key]
-    table.sort(lots, byPrice)
-    local qty = 0
-    for _, lot in ipairs(lots) do qty = qty + lot.count end
-    history[key] = history[key] or {}
-    ns.addPoint(history[key], day, lots[1].price, ns.marketPrice(lots, qty), qty)
+    record(history, day, key, lots)
   end
 
   for key, points in pairs(history) do
@@ -351,6 +356,43 @@ purchases:SetScript("OnEvent", function(_, event, a, b)
     if event == "COMMODITY_PURCHASE_SUCCEEDED" then remember(c[1], c[2], c[3]) end
     pendingCommodity = nil
   end
+end)
+
+---------------------------------------------------------------- поиск в окне аукциона
+
+-- Поиск предмета в штатном окне аукциона (и клик по строке Goldalion) тоже даёт точку за сегодня:
+-- отслеживаемые предметы обновляются чаще полного скана. Своих запросов не шлём — читаем то, что
+-- запросило окно Blizzard. Неполный список не пишем: штук было бы меньше, чем на аукционе.
+local searches = CreateFrame("Frame")
+searches:RegisterEvent("COMMODITY_SEARCH_RESULTS_UPDATED")
+searches:RegisterEvent("COMMODITY_SEARCH_RESULTS_ADDED")
+searches:RegisterEvent("ITEM_SEARCH_RESULTS_UPDATED")
+searches:RegisterEvent("ITEM_SEARCH_RESULTS_ADDED")
+searches:SetScript("OnEvent", function(_, event, arg)
+  local byKey = {}
+  if event == "COMMODITY_SEARCH_RESULTS_UPDATED" or event == "COMMODITY_SEARCH_RESULTS_ADDED" then
+    if not AH.HasFullCommoditySearchResults(arg) then return end
+    local lots = {}
+    for i = 1, AH.GetNumCommoditySearchResults(arg) do
+      local r = AH.GetCommoditySearchResultInfo(arg, i)
+      if r and r.quantity > 0 then lots[#lots + 1] = { price = r.unitPrice, count = r.quantity } end
+    end
+    byKey[tostring(arg)] = lots[1] and lots
+  elseif event == "ITEM_SEARCH_RESULTS_UPDATED" or event == "ITEM_SEARCH_RESULTS_ADDED" then
+    if not AH.HasFullItemSearchResults(arg) then return end
+    for i = 1, AH.GetNumItemSearchResults(arg) do
+      local r = AH.GetItemSearchResultInfo(arg, i)
+      local key = r and r.buyoutAmount and r.quantity > 0 and r.itemLink and ns.keyOf(r.itemLink)
+      if key then
+        byKey[key] = byKey[key] or {}
+        table.insert(byKey[key], { price = r.buyoutAmount / r.quantity, count = r.quantity })
+      end
+    end
+  else
+    return
+  end
+  local day, history = ns.today(), ns.history()
+  for key, lots in pairs(byKey) do record(history, day, key, lots) end
 end)
 
 SLASH_GOLDALION1 = "/gold"

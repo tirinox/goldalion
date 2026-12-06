@@ -141,7 +141,7 @@ end
 dummyMeta.__call = function() return dummy() end
 
 local handlers, timers, loaded = {}, {}, false
-local rowInit, shown, provider, tooltipHook = nil, false, nil, nil
+local rowInit, shown, provider, tooltipHook, chartShown = nil, false, nil, nil, nil
 local said = {}
 
 -- itemID → { базовое название, требуемый уровень, стак }
@@ -195,6 +195,8 @@ function CreateFrame(_, name, _, template)
   if name == "GoldalionFrame" then
     f.IsShown = function() return shown end
     f.SetShown = function(_, value) shown = value end
+  elseif template == "TooltipBackdropTemplate" then
+    f.Show = function() chartShown = true end
   elseif template == "WowScrollBoxList" then
     f.SetDataProvider = function(_, list) provider = list end
   end
@@ -347,14 +349,12 @@ assert(added == "обычная 500, мин 500")
 added, tooltipLink = nil, link(999, "Нет истории")
 tooltipHook(tooltip)
 assert(added == nil)
--- График вставляется только в основную подсказку и только для предмета с историей.
-local inserted
-function GameTooltip_InsertFrame(_, frame) inserted = frame end
+-- График показывается только у основной подсказки и только для предмета с историей.
 tooltipHook(tooltip)
-assert(inserted == nil)
+assert(not chartShown)
 tooltipLink = link(502, "Магическая ткань")
 tooltipHook(GameTooltip)
-assert(inserted)
+assert(chartShown)
 -- Выкупы: ставка без выкупа и неудачная покупка не записываются; товар — цена за штуку.
 local lines = {}
 tooltip.AddDoubleLine = function(_, left, right) lines[#lines + 1] = left .. " | " .. right end
@@ -455,6 +455,29 @@ assert(ns.market() == "Horde" and db.deals == hordeDeals and db.lastScan == hord
 factionGroup = "Alliance"
 assert(ns.market() == "Alliance" and ns.history() ~= history)
 factionGroup = "Horde"
+
+-- Поиск в окне аукциона на следующий день дописывает точку без полного скана; неполный список — нет.
+now = now + 86400
+local full, results = false, { { quantity = 30, unitPrice = 400 }, { quantity = 70, unitPrice = 600 } }
+C_AuctionHouse.HasFullCommoditySearchResults = function() return full end
+C_AuctionHouse.GetNumCommoditySearchResults = function() return #results end
+C_AuctionHouse.GetCommoditySearchResultInfo = function(_, i) return results[i] end
+fire("COMMODITY_SEARCH_RESULTS_UPDATED", 502)
+assert(#history["502"] == 4 * 6, "список ещё догружается")
+full = true
+fire("COMMODITY_SEARCH_RESULTS_UPDATED", 502)
+fire("COMMODITY_SEARCH_RESULTS_ADDED", 502) -- повтор не плодит точек
+local p = history["502"]
+assert(#p == 4 * 7 and p[#p - 3] == ns.today() and p[#p - 2] == 400 and p[#p - 1] == 400 and p[#p] == 100)
+-- Предметы: ключ по ссылке лота (с суффиксом), лот без выкупа пропускается.
+local itemLots = { { quantity = 1, buyoutAmount = 7000, itemLink = "|Hitem:15210::::::-17:123:60|h[Меч обезьяны]|h" },
+                   { quantity = 1, itemLink = "|Hitem:15210::::::-17:123:60|h[Меч обезьяны]|h" } }
+C_AuctionHouse.HasFullItemSearchResults = function() return true end
+C_AuctionHouse.GetNumItemSearchResults = function() return #itemLots end
+C_AuctionHouse.GetItemSearchResultInfo = function(_, i) return itemLots[i] end
+fire("ITEM_SEARCH_RESULTS_UPDATED", { itemID = 15210 })
+p = history["15210:-17"]
+assert(#p == 4 and p[1] == ns.today() and p[2] == 7000 and p[3] == 7000 and p[4] == 1)
 
 -- Закрытие аукциона посреди скана прерывает его.
 ns.startScan()
